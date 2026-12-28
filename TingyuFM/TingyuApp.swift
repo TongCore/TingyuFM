@@ -59,14 +59,46 @@ struct CoverImage: View {
 final class CoverStore: @unchecked Sendable {
     static let shared = CoverStore()
     private let cache = NSCache<NSURL, UIImage>()
+    private let urlCache = URLCache(memoryCapacity: 32 << 20, diskCapacity: 128 << 20)
     private let session: URLSession
 
     private init() {
         let config = URLSessionConfiguration.default
-        config.urlCache = URLCache(memoryCapacity: 32 << 20, diskCapacity: 128 << 20)
+        config.urlCache = urlCache
         config.requestCachePolicy = .returnCacheDataElseLoad
         session = URLSession(configuration: config)
         cache.countLimit = 200
+    }
+
+    /// 磁盘缓存占用（封面等都在 Library/Caches 里）。
+    static func diskCacheBytes() -> Int64 {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+              let files = FileManager.default.enumerator(
+                at: dir, includingPropertiesForKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey])
+        else { return 0 }
+        var total: Int64 = 0
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(
+                    forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]),
+                  values.isRegularFile == true else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// 清理缓存：内存封面 + 封面磁盘缓存 + 共用网络缓存 + Library/Caches 内容。
+    /// 收藏和登录存在 UserDefaults 里，不在这里动。返回实际腾出的字节数。
+    func clearCache() -> Int64 {
+        let before = Self.diskCacheBytes()
+        cache.removeAllObjects()
+        urlCache.removeAllCachedResponses()
+        URLCache.shared.removeAllCachedResponses()
+        if let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+           let items = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: nil) {
+            for item in items { try? FileManager.default.removeItem(at: item) }
+        }
+        return max(before - Self.diskCacheBytes(), 0)
     }
 
     func cached(_ url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
@@ -782,6 +814,10 @@ private struct VinylDisc: View {
 struct LoginView: View {
     @ObservedObject var access: Access
     @State private var code = ""
+    @State private var cacheBytes: Int64?
+    @State private var clearing = false
+    @State private var confirmClear = false
+    @State private var clearMessage = ""
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -823,12 +859,55 @@ struct LoginView: View {
                         Button("退出登录", role: .destructive) { access.logout() }
                             .foregroundStyle(Color.brand).padding(.top, 8)
                     }
+                    Divider().padding(.top, 8)
+                    Button { confirmClear = true } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "trash")
+                            Text("清理缓存").font(.subheadline.weight(.semibold))
+                            Spacer()
+                            if clearing {
+                                ProgressView()
+                            } else {
+                                Text(cacheBytes.map {
+                                    ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                                } ?? "计算中")
+                                    .font(.subheadline).foregroundStyle(Color.sub)
+                            }
+                        }
+                        .padding(.horizontal, 16).frame(height: 50)
+                        .background(Color.white, in: .rect(cornerRadius: 14))
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(clearing)
+                    .accessibilityLabel("清理缓存")
+                    if !clearMessage.isEmpty {
+                        Text(clearMessage).font(.caption).foregroundStyle(Color.sub)
+                    }
                     Spacer()
                 }
                 .foregroundStyle(Color.ink)
                 .padding(24)
             }
             .navigationBarHidden(true)
+            .task { cacheBytes = await Task.detached { CoverStore.diskCacheBytes() }.value }
+            .confirmationDialog("清理缓存？", isPresented: $confirmClear, titleVisibility: .visible) {
+                Button("清理缓存", role: .destructive) {
+                    clearing = true
+                    clearMessage = ""
+                    Task {
+                        let freed = await Task.detached { CoverStore.shared.clearCache() }.value
+                        cacheBytes = await Task.detached { CoverStore.diskCacheBytes() }.value
+                        clearing = false
+                        clearMessage = freed > 0
+                            ? "已清理 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file))，封面下次打开重新加载"
+                            : "缓存已清理，封面下次打开重新加载"
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("只清封面等缓存，不删收藏和登录。")
+            }
         }
         .preferredColorScheme(.light)
     }
