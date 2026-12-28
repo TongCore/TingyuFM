@@ -1,8 +1,8 @@
-# 听屿 FM
+# 荔枝音乐
 
-<p align="center"><img src="docs/icon.svg" width="128" alt="听屿 FM 图标"></p>
+<p align="center"><img src="docs/icon.svg" width="128" alt="荔枝音乐图标"></p>
 
-听屿 FM 音乐站的 iOS App。图标是简约红色一套：珊瑚红到深红的渐变底上，一枚白粉色音符，符尾展开成一片叶子。
+荔枝音乐 iOS App（原听屿 FM 音乐站）。图标是简约红色一套：珊瑚红到深红的渐变底上，一枚白粉色音符，符尾展开成一片叶子。
 
 独立仓库，工程结构参考轻刷（XcodeGen + 本地 Swift Package + GitHub Actions 出未签名 IPA），不改动轻刷仓库。界面照参考截图版式自己写：浅色专辑三列、暖色黑胶播放页、居中歌词、我的歌单收藏。
 
