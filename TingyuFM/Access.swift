@@ -221,13 +221,21 @@ import TingyuCore
         let ext = (decodedFile as NSString).pathExtension
         let safeTitle = track.title.components(separatedBy: CharacterSet(charactersIn: "/:\\"))
             .joined(separator: "-")
-        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Downloads", isDirectory: true)
+        let folder = LocalLibrary.folder
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let destination = folder.appendingPathComponent(
-            ext.isEmpty ? safeTitle : safeTitle + "." + ext)
+        var fileName = ext.isEmpty ? safeTitle : safeTitle + "." + ext
+        // 同名歌已下载过且属于别的歌时带上专辑名，别把人家的文件覆盖掉。
+        if let owner = LocalLibrary.ownerID(ofFileName: fileName), owner != track.id {
+            let safeAlbum = track.album.components(separatedBy: CharacterSet(charactersIn: "/:\\"))
+                .joined(separator: "-")
+            fileName = ext.isEmpty ? "\(safeTitle) - \(safeAlbum)"
+                                   : "\(safeTitle) - \(safeAlbum).\(ext)"
+        }
+        let destination = folder.appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: destination)
         try FileManager.default.moveItem(at: tempURL, to: destination)
+        // 登记进本地歌曲清单，之后在「本地歌曲」里离线播放。
+        LocalLibrary.shared.record(track: track, fileURL: destination)
         return destination
     }
 }

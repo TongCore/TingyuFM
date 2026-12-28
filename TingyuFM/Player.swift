@@ -12,6 +12,8 @@ import UIKit
     @Published var lyrics: [LyricLine] = []
     @Published var error = ""
     @Published var repeatOne = false
+    /// 当前这首是不是放的本地已下载文件（离线播放）。
+    @Published var isLocal = false
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     private var av = AVPlayer()
     private var timer: Timer?
@@ -77,6 +79,16 @@ import UIKit
         guard let track = current else { return }
         error = ""; lyrics = []; time = 0; duration = 0
         do {
+            // 已下载到本地的歌直接放本地文件：离线可听，也不走网络授权。
+            if let local = LocalLibrary.localURL(for: track) {
+                isLocal = true
+                av.replaceCurrentItem(with: AVPlayerItem(url: local))
+                av.play(); playing = true
+                updateNowPlaying(track)
+                await loadLyrics(track)
+                return
+            }
+            isLocal = false
             let url = try await access.audioURL(for: track)
             guard current?.id == track.id else { return }
             av.replaceCurrentItem(with: AVPlayerItem(url: url))

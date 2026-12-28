@@ -205,9 +205,14 @@ struct RootView: View {
                 .presentationDetents([.large])
         }
         .sheet(isPresented: $showLogin) {
-            LoginView(access: access, favorites: favorites,
+            LoginView(access: access, favorites: favorites, player: player,
                       albumCount: albums.count,
-                      trackCount: albums.reduce(0) { $0 + $1.tracks.count })
+                      trackCount: albums.reduce(0) { $0 + $1.tracks.count },
+                      allTracks: albums.flatMap(\.tracks)) {
+                // 个人中心是 sheet，先关掉它再开播放页，不然两个 sheet 会打架。
+                playerTab = 0; showLogin = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showPlayer = true }
+            }
         }
         .task {
             if albums.isEmpty,
@@ -215,6 +220,7 @@ struct RootView: View {
                let data = try? Data(contentsOf: url),
                let tracks = try? JSONDecoder().decode([Track].self, from: data) {
                 albums = Catalog.albums(from: tracks)
+                LocalLibrary.shared.refresh(tracks: tracks)
             }
         }
     }
@@ -370,12 +376,14 @@ private struct DownloadView: View {
         VStack(spacing: 16) {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.system(size: 44)).foregroundStyle(Color.brand)
-            if access.downloadActive {
-                Text("下载已开通").font(.title3.bold())
-                Text("\(access.downloadEmail) · \(expiryText)")
-                    .font(.subheadline).foregroundStyle(Color.sub)
+            if access.downloadActive || downloadedURL != nil {
+                Text(access.downloadActive ? "下载已开通" : "已下载到本地").font(.title3.bold())
+                if access.downloadActive {
+                    Text("\(access.downloadEmail) · \(expiryText)")
+                        .font(.subheadline).foregroundStyle(Color.sub)
+                }
                 if let downloadedURL {
-                    Text("《\(track.title)》已下载").font(.subheadline)
+                    Text("《\(track.title)》已在本地歌曲里，可离线播放").font(.subheadline)
                     ShareLink(item: downloadedURL) {
                         Label("保存 / 分享文件", systemImage: "square.and.arrow.up")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
@@ -446,6 +454,7 @@ private struct DownloadView: View {
             if email.isEmpty {
                 email = access.downloadEmail.isEmpty ? access.email : access.downloadEmail
             }
+            if downloadedURL == nil { downloadedURL = LocalLibrary.localURL(for: track) }
             await access.refreshDownloadStatus()
             await access.refreshPayConfig()
             if !access.downloadActive { await access.pollPayStatus() }
@@ -506,6 +515,7 @@ private struct TrackRow: View {
     @ObservedObject var favorites: Favorites
     @ObservedObject var access: Access
     let play: () -> Void
+    @ObservedObject private var local = LocalLibrary.shared
     @State private var showDownload = false
 
     var body: some View {
@@ -537,12 +547,13 @@ private struct TrackRow: View {
             }
             .buttonStyle(.plain)
             Button { showDownload = true } label: {
-                Image(systemName: "arrow.down.circle")
+                Image(systemName: local.contains(track)
+                      ? "checkmark.circle.fill" : "arrow.down.circle")
                     .font(.system(size: 17))
-                    .foregroundStyle(Color.sub)
+                    .foregroundStyle(local.contains(track) ? Color.brand : Color.sub)
                     .frame(width: 38, height: 42).contentShape(.circle)
             }
-            .accessibilityLabel("下载歌曲，付费功能")
+            .accessibilityLabel(local.contains(track) ? "已下载到本地" : "下载歌曲，付费功能")
             Button { favorites.toggle(track) } label: {
                 Image(systemName: favorites.contains(track) ? "heart.fill" : "heart")
                     .font(.system(size: 17))
@@ -867,9 +878,11 @@ struct PlayerView: View {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title).font(.system(size: 23, weight: .semibold)).lineLimit(1)
-                        Text("李志 - \(track.album)" + ([track.qualityLabel, track.qualityDetail]
+                        Text("李志 - \(track.album)" + ([track.qualityLabel, track.qualityDetail,
+                                player.isLocal ? "本地" : nil]
                                 .compactMap { $0 }.isEmpty ? ""
-                                : " · " + [track.qualityLabel, track.qualityDetail]
+                                : " · " + [track.qualityLabel, track.qualityDetail,
+                                           player.isLocal ? "本地" : nil]
                                     .compactMap { $0 }.joined(separator: " · ")))
                             .font(.system(size: 14))
                             .foregroundStyle(Color.ink.opacity(0.55)).lineLimit(1)
@@ -995,8 +1008,12 @@ private struct VinylDisc: View {
 struct LoginView: View {
     @ObservedObject var access: Access
     @ObservedObject var favorites: Favorites
+    @ObservedObject var player: Player
     var albumCount = 0
     var trackCount = 0
+    var allTracks: [Track] = []
+    var openPlayer: () -> Void = {}
+    @ObservedObject private var local = LocalLibrary.shared
     @State private var code = ""
     @State private var cacheBytes: Int64?
     @State private var clearing = false
@@ -1032,6 +1049,7 @@ struct LoginView: View {
                     VStack(spacing: 16) {
                         headerCard
                         statsRow
+                        localCard
                         downloadCard
                         if access.loggedIn {
                             accountCard
@@ -1059,6 +1077,7 @@ struct LoginView: View {
             }
             .navigationBarHidden(true)
             .task {
+                local.refresh(tracks: allTracks)
                 cacheBytes = await Task.detached { CoverStore.diskCacheBytes() }.value
                 await access.refreshDownloadStatus()
             }
@@ -1077,7 +1096,7 @@ struct LoginView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("只清封面等缓存，不删收藏和登录。")
+                Text("只清封面等缓存，不删收藏、登录和本地歌曲。")
             }
             .confirmationDialog("退出登录？", isPresented: $confirmLogout, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) { access.logout() }
@@ -1158,6 +1177,36 @@ struct LoginView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(18)
         .background(Color.white, in: .rect(cornerRadius: 18))
+    }
+
+    // 本地歌曲：在 App 内下载的歌，离线播放
+    private var localCard: some View {
+        NavigationLink {
+            LocalSongsView(player: player, favorites: favorites, access: access,
+                           allTracks: allTracks) {
+                dismiss(); openPlayer()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.title3).foregroundStyle(Color.brand).frame(width: 28)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("本地歌曲").font(.headline)
+                    Text(local.songs.isEmpty
+                         ? "下载的歌会出现在这里，离线也能听"
+                         : "\(local.songs.count) 首 · \(ByteCountFormatter.string(fromByteCount: local.totalBytes, countStyle: .file)) · 离线可听")
+                        .font(.subheadline).foregroundStyle(Color.sub)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold)).foregroundStyle(Color.sub)
+            }
+            .padding(18)
+            .background(Color.white, in: .rect(cornerRadius: 18))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("本地歌曲")
     }
 
     private var accountCard: some View {
@@ -1248,5 +1297,157 @@ struct LoginView: View {
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .padding(.horizontal, 16).frame(height: 50)
             .background(Color.page, in: .rect(cornerRadius: 14))
+    }
+}
+
+/// 本地歌曲：App 内下载的歌都在这，点歌离线播放（不走网络），左滑可删。
+struct LocalSongsView: View {
+    @ObservedObject var player: Player
+    @ObservedObject var favorites: Favorites
+    @ObservedObject var access: Access
+    var allTracks: [Track] = []
+    let openPlayer: () -> Void
+    @ObservedObject private var local = LocalLibrary.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var pendingDelete: LocalLibrary.Song?
+
+    private var playableTracks: [Track] { local.songs.compactMap(\.track) }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color.page.ignoresSafeArea()
+            if local.songs.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 44)).foregroundStyle(Color.sub)
+                    Text("还没有本地歌曲").font(.headline)
+                    Text("在专辑或播放页点下载，下载好的歌会出现在这里，没网也能听")
+                        .font(.subheadline).foregroundStyle(Color.sub)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
+                }
+                .foregroundStyle(Color.ink)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List {
+                    Section {
+                        Button {
+                            player.play(queue: playableTracks, index: 0); openPlayer()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "play.circle.fill")
+                                    .font(.system(size: 24)).foregroundStyle(Color.brand)
+                                Text("全部播放").font(.system(size: 18, weight: .semibold))
+                                Text("(共\(playableTracks.count)首 · 离线)")
+                                    .font(.system(size: 14)).foregroundStyle(Color.sub)
+                                Spacer()
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(Color.page)
+                    }
+                    Section {
+                        ForEach(local.songs) { song in
+                            songRow(song)
+                                .listRowBackground(Color.white)
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) {
+                                        pendingDelete = song
+                                    } label: {
+                                        Label("删除", systemImage: "trash")
+                                    }
+                                }
+                        }
+                    } footer: {
+                        Text("共 \(local.songs.count) 首 · 占用 \(ByteCountFormatter.string(fromByteCount: local.totalBytes, countStyle: .file))。本地歌曲离线播放，不走网络；删除只删 App 里的文件。")
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+                .padding(.bottom, player.current == nil ? 0 : 72)
+            }
+            if let track = player.current {
+                PillView(track: track, openPlayer: openPlayer, openQueue: openPlayer)
+                    .padding(.horizontal, 14).padding(.bottom, 10)
+            }
+        }
+        .foregroundStyle(Color.ink)
+        .navigationTitle("本地歌曲")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(Color.page, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left").font(.body.weight(.semibold))
+                }.accessibilityLabel("返回")
+            }
+        }
+        .confirmationDialog("删除本地歌曲？",
+                            isPresented: Binding(get: { pendingDelete != nil },
+                                                 set: { if !$0 { pendingDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("删除《\(pendingDelete?.title ?? "")》", role: .destructive) {
+                if let song = pendingDelete { local.delete(song) }
+                pendingDelete = nil
+            }
+            Button("取消", role: .cancel) { pendingDelete = nil }
+        } message: {
+            Text("只删 App 里下载的文件，收藏不受影响。")
+        }
+        .task { local.refresh(tracks: allTracks) }
+    }
+
+    private func songRow(_ song: LocalLibrary.Song) -> some View {
+        HStack(spacing: 14) {
+            CoverImage(url: song.track?.coverURL, pixels: 160)
+                .frame(width: 48, height: 48)
+                .clipShape(.rect(cornerRadius: 8))
+            Button {
+                guard let track = song.track,
+                      let index = playableTracks.firstIndex(where: { $0.id == track.id })
+                else { return }
+                player.play(queue: playableTracks, index: index); openPlayer()
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(song.title)
+                        .font(.system(size: 17))
+                        .foregroundStyle(song.track != nil
+                                         && player.current?.id == song.track?.id
+                                         ? Color.brand : Color.ink)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if let track = song.track, favorites.contains(track) {
+                            Image(systemName: "heart.fill").font(.system(size: 11))
+                                .foregroundStyle(Color.brand)
+                        }
+                        if let quality = song.track?.qualityBadgeLabel {
+                            Text(quality).font(.system(size: 11))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .overlay { Capsule().strokeBorder(Color.sub.opacity(0.6)) }
+                                .foregroundStyle(Color.sub)
+                        }
+                        Text(song.track.map { "李志 - \($0.album)" } ?? "本地文件")
+                            .font(.system(size: 13)).foregroundStyle(Color.sub).lineLimit(1)
+                    }
+                    Text(ByteCountFormatter.string(fromByteCount: song.bytes, countStyle: .file))
+                        .font(.system(size: 12)).foregroundStyle(Color.sub)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            if let track = song.track {
+                Button { favorites.toggle(track) } label: {
+                    Image(systemName: favorites.contains(track) ? "heart.fill" : "heart")
+                        .font(.system(size: 17))
+                        .foregroundStyle(favorites.contains(track) ? Color.brand : Color.sub)
+                        .frame(width: 42, height: 42).contentShape(.circle)
+                }
+                .accessibilityLabel(favorites.contains(track) ? "取消收藏" : "收藏")
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
