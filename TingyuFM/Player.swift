@@ -10,6 +10,7 @@ import TingyuCore
     @Published var duration: Double = 0
     @Published var lyrics: [LyricLine] = []
     @Published var error = ""
+    @Published var repeatOne = false
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
     private var av = AVPlayer()
     private var timer: Timer?
@@ -20,7 +21,11 @@ import TingyuCore
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         try? AVAudioSession.sharedInstance().setActive(true)
         NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.next() }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.repeatOne { self.seek(0); self.av.play(); self.playing = true }
+                else { self.next() }
+            }
         }
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { [weak self] _ in self?.av.play(); self?.playing = true; return .success }
