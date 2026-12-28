@@ -101,7 +101,8 @@ struct RootView: View {
     @ObservedObject var access: Access
     @StateObject private var player: Player
     @State private var albums: [Album] = []
-    @State private var tab = 0               // 0 专辑 1 歌曲
+    @State private var tab = 0               // 0 刷歌（全屏上下滑）1 专辑墙 2 歌曲
+    @State private var feedID: String?
     @State private var query = ""
     @State private var searching = false
     @State private var showPlayer = false
@@ -132,7 +133,7 @@ struct RootView: View {
                 VStack(spacing: 0) {
                     topBar
                     if searching { searchField }
-                    if tab == 0 { albumWall } else { songList }
+                    if tab == 0 { feed } else if tab == 1 { albumWall } else { songList }
                 }
                 if let track = player.current {
                     playerPill(track).padding(.horizontal, 12).padding(.bottom, 8)
@@ -143,7 +144,7 @@ struct RootView: View {
                 AlbumView(album: album, player: player) { showPlayer = true }
             }
         }
-        .sheet(isPresented: $showPlayer) { PlayerView(player: player) }
+        .sheet(isPresented: $showPlayer) { PlayerView(player: player).presentationDetents([.large]) }
         .sheet(isPresented: $showLogin) { LoginView(access: access) }
         .task {
             if albums.isEmpty,
@@ -158,8 +159,9 @@ struct RootView: View {
     // 顶部：频道字 + 搜索 + 我，和轻刷首页顶栏一个排法
     private var topBar: some View {
         HStack(spacing: 18) {
-            channel("专辑", 0)
-            channel("歌曲", 1)
+            channel("刷歌", 0)
+            channel("专辑", 1)
+            channel("歌曲", 2)
             Spacer()
             Button { withAnimation(.smooth(duration: 0.25)) { searching.toggle(); if !searching { query = "" } } } label: {
                 Image(systemName: "magnifyingglass").font(.title3.weight(.semibold))
@@ -207,6 +209,36 @@ struct RootView: View {
         .background(Color.white.opacity(0.08), in: .capsule)
         .padding(.horizontal, 12).padding(.bottom, 8)
         .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+
+    // 全屏上下滑刷歌：一屏一张专辑，封面铺满背景虚化，中间大封面，
+    // 右侧竖条（歌词 / 曲目 / 下一首），上滑下一张、下滑上一张。
+    // 已经在播时滑到哪张就自动播哪张；还没播过时不自动出声，点大封面播。
+    private var feed: some View {
+        GeometryReader { geo in
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(shownAlbums) { album in
+                        FeedPage(album: album, player: player,
+                                 openPlayer: { showPlayer = true })
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .id(album.id)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $feedID)
+            .scrollIndicators(.hidden)
+            .onChange(of: feedID) { _, newID in
+                guard let newID, player.current != nil,
+                      let album = shownAlbums.first(where: { $0.id == newID }),
+                      player.current?.directory != album.directory,
+                      !album.tracks.isEmpty else { return }
+                player.play(queue: album.tracks, index: 0)
+            }
+        }
     }
 
     // 双列卡片墙：封面、标题、曲数，间隙 4、圆角 6，和轻刷墙一样紧
@@ -299,6 +331,111 @@ struct RootView: View {
         .contentShape(.capsule)
         .onTapGesture { showPlayer = true }
         .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
+    }
+}
+
+
+/// 刷歌一屏：虚化封面背景 + 大封面 + 右侧竖条 + 底部歌名。
+private struct FeedPage: View {
+    let album: Album
+    @ObservedObject var player: Player
+    let openPlayer: () -> Void
+
+    private var isThisAlbum: Bool { player.current?.directory == album.directory }
+    private var shownTrack: Track? { isThisAlbum ? player.current : album.tracks.first }
+
+    var body: some View {
+        ZStack {
+            CoverImage(url: album.coverURL, pixels: 480)
+                .ignoresSafeArea()
+                .blur(radius: 42)
+                .overlay(Color.black.opacity(0.45))
+            LinearGradient(colors: [.clear, .black.opacity(0.55)],
+                           startPoint: .center, endPoint: .bottom)
+                .ignoresSafeArea()
+
+            VStack(spacing: 18) {
+                Spacer(minLength: 0)
+                Button { toggleAlbum() } label: {
+                    CoverImage(url: album.coverURL, pixels: 900)
+                        .aspectRatio(1, contentMode: .fit)
+                        .clipShape(.rect(cornerRadius: 16))
+                        .overlay {
+                            if !(isThisAlbum && player.playing) {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 44, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 84, height: 84)
+                                    .background(.black.opacity(0.35), in: .circle)
+                            }
+                        }
+                        .shadow(color: .black.opacity(0.55), radius: 28, y: 14)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 34)
+                .accessibilityLabel(isThisAlbum && player.playing ? "暂停" : "播放\(album.name)")
+
+                VStack(spacing: 5) {
+                    Text(shownTrack?.title ?? album.name)
+                        .font(.title3.bold()).lineLimit(1)
+                    Text("\(album.name) · \(album.tracks.count) 首")
+                        .font(.subheadline).foregroundStyle(.white.opacity(0.65)).lineLimit(1)
+                    if isThisAlbum, player.duration > 0 {
+                        ProgressView(value: min(max(player.time / player.duration, 0), 1))
+                            .tint(Color.brand)
+                            .padding(.horizontal, 44).padding(.top, 6)
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 24)
+                Spacer(minLength: 0)
+            }
+            .padding(.bottom, 76)
+
+            // 右侧竖条，和轻刷视频页一个排法
+            VStack(spacing: 22) {
+                Spacer()
+                railButton(isThisAlbum && player.playing ? "pause.fill" : "play.fill",
+                           isThisAlbum && player.playing ? "暂停" : "播放") { toggleAlbum() }
+                railButton("text.quote", "歌词") {
+                    if !isThisAlbum { player.play(queue: album.tracks, index: 0) }
+                    openPlayer()
+                }
+                NavigationLink(value: album) {
+                    railLabel("music.note.list", "曲目")
+                }.buttonStyle(.plain)
+                railButton("forward.fill", "下一首") {
+                    if isThisAlbum { player.next() }
+                    else { player.play(queue: album.tracks, index: 0) }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.trailing, 12).padding(.bottom, 96)
+        }
+        .clipped()
+    }
+
+    private func toggleAlbum() {
+        if isThisAlbum { player.toggle() }
+        else if !album.tracks.isEmpty { player.play(queue: album.tracks, index: 0) }
+    }
+
+    private func railLabel(_ icon: String, _ title: String) -> some View {
+        VStack(spacing: 4) {
+            Image(systemName: icon).font(.system(size: 24, weight: .semibold))
+                .frame(width: 48, height: 48)
+                .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
+            Text(title).font(.caption2.weight(.medium))
+                .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
+        }
+        .foregroundStyle(.white)
+        .contentShape(.rect)
+    }
+
+    private func railButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { railLabel(icon, title) }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title)
     }
 }
 
@@ -441,11 +578,16 @@ struct PlayerView: View {
                     Color.clear.frame(width: 44, height: 44)
                 }
 
+                // 三页左右滑：大封面 / 歌词页 / 队列
+                TabView(selection: $tab) {
+                    coverPage.tag(0)
+                    lyrics.tag(1)
+                    queue.tag(2)
+                }
+                .tabViewStyle(.page(indexDisplayMode: .always))
+                .indexViewStyle(.page(backgroundDisplayMode: .always))
+
                 if let track = player.current {
-                    CoverImage(url: track.coverURL, pixels: 900)
-                        .frame(width: 280, height: 280)
-                        .clipShape(.rect(cornerRadius: 12))
-                        .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
                     VStack(spacing: 4) {
                         Text(track.title).font(.title3.bold()).lineLimit(1)
                         Text(track.album).font(.subheadline).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
@@ -482,12 +624,6 @@ struct PlayerView: View {
                     }.accessibilityLabel("下一首")
                 }
 
-                Picker("", selection: $tab) {
-                    Text("歌词").tag(0); Text("队列").tag(1)
-                }
-                .pickerStyle(.segmented)
-
-                if tab == 0 { lyrics } else { queue }
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 20)
@@ -495,15 +631,49 @@ struct PlayerView: View {
         .preferredColorScheme(.dark)
     }
 
+    // 大封面页：封面尽量铺满宽度，点封面播放/暂停
+    private var coverPage: some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width, geo.size.height)
+            VStack {
+                Spacer(minLength: 0)
+                if let track = player.current {
+                    Button { player.toggle() } label: {
+                        CoverImage(url: track.coverURL, pixels: 1080)
+                            .frame(width: side, height: side)
+                            .clipShape(.rect(cornerRadius: 18))
+                            .overlay {
+                                if !player.playing {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 40, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 80, height: 80)
+                                        .background(.black.opacity(0.35), in: .circle)
+                                }
+                            }
+                            .shadow(color: .black.opacity(0.55), radius: 28, y: 14)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(player.playing ? "暂停" : "播放")
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .padding(.bottom, 28)
+    }
+
+    // 歌词页：整页歌词，当前行放大高亮并自动滚到中间
     private var lyrics: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
                     ForEach(player.lyrics) { line in
-                        let isOn = line.time <= player.time
+                        let isCurrent = line.id == player.lyrics.last(where: { $0.time <= player.time })?.id
                         Text(line.text)
-                            .font(isOn ? .body.weight(.bold) : .body)
-                            .foregroundStyle(isOn ? .white : .white.opacity(0.4))
+                            .font(isCurrent ? .title3.weight(.bold) : .body)
+                            .foregroundStyle(isCurrent ? .white : .white.opacity(0.38))
+                            .animation(.smooth(duration: 0.25), value: isCurrent)
                             .multilineTextAlignment(.center)
                             .id(line.id)
                     }
@@ -511,7 +681,7 @@ struct PlayerView: View {
                         Text("暂无歌词").foregroundStyle(.white.opacity(0.4)).padding(.top, 30)
                     }
                 }
-                .frame(maxWidth: .infinity).padding(.vertical, 12)
+                .frame(maxWidth: .infinity).padding(.vertical, 40)
             }
             .scrollIndicators(.hidden)
             .onChange(of: player.time) { _, _ in
@@ -546,6 +716,7 @@ struct PlayerView: View {
                     .buttonStyle(.plain)
                 }
             }
+            .padding(.bottom, 32)
         }
         .scrollIndicators(.hidden)
     }
