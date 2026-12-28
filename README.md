@@ -1,7 +1,52 @@
-# 听屿 FM iOS
+# 听屿 FM
 
-音乐站的 iOS App：专辑列表、播放、歌词、队列、邮箱授权。结构参考轻刷（XcodeGen + 本地 Package + Actions 出未签名 IPA），独立仓库，不动轻刷。
+听屿 FM 音乐站的 iOS App。在一座岛上听歌：黑胶唱片像太阳升在海面上，橙色唱片芯是播放键，海浪在下面——图标和音乐站的黑底橙色是一套。
 
-构建：`sh scripts/build-ipa.sh`（需 Xcode + xcodegen），或推 main 后在 Actions 下载 TingyuFM 产物。未签名包需自签安装。
+独立仓库，结构参考轻刷（XcodeGen + 本地 Swift Package + GitHub Actions 出未签名 IPA），不改动轻刷仓库。
 
-曲库目录打包在 `TingyuFM/Resources/catalog.json`（43 张专辑、642 首）；音频与歌词走音乐站接口，播放前邮箱授权。
+## 功能
+
+- **专辑列表**：43 张专辑、642 首歌，网格浏览，搜索专辑或歌曲
+- **专辑详情**：曲目列表，播放全部或点任意一首
+- **播放**：流式播放，底部播放条，上一首 / 下一首，进度拖动，播完自动下一首
+- **播放页**：大封面、歌词（当前行高亮滚动）、播放队列点选切歌
+- **后台与锁屏**：后台音频，锁屏 / 控制中心显示歌曲信息并可控制
+- **邮箱授权**：与音乐站同一套名单制——名单内邮箱验证后走自有服务器直连，其余走免费通道；发码、验证、退出，会话本地保存，播放前取授权音频链接
+
+曲库目录打包在 `TingyuFM/Resources/catalog.json`；音频与歌词走音乐站接口，不打包进 App。
+
+## 图标
+
+图标由 `scripts/generate-icon.py` 用纯 Python 标准库绘制（不需要 PIL），构建时自动生成 40–1024 全部尺寸到 `TingyuFM/Assets.xcassets/AppIcon.appiconset/`，生成的 PNG 不进仓库。想改图标就改这个脚本，本地预览：
+
+```sh
+python3 scripts/generate-icon.py
+```
+
+## 构建
+
+需要 Xcode + [XcodeGen](https://github.com/yonaskolb/XcodeGen)：
+
+```sh
+sh scripts/build-ipa.sh   # 生成图标 → xcodegen → 未签名构建 → build/TingyuFM.ipa
+```
+
+也可以推 `main` 后在 GitHub Actions 下载 `TingyuFM` 产物；打 `v*` 标签会附 IPA 发 Release。
+
+未签名包需自签安装（免费 Apple ID 7 天、付费开发者账号 1 年，或用自己的签名工具）。
+
+## 结构
+
+```
+TingyuFM/            App 本体（SwiftUI）
+  TingyuApp.swift    专辑列表 / 详情 / 播放页 / 登录页
+  Player.swift       AVPlayer 播放、歌词、队列、锁屏信息
+  Access.swift       邮箱授权（名单直连 / 免费通道）
+  Resources/         曲库目录 catalog.json
+  Assets.xcassets/   AppIcon（构建时生成）
+Packages/TingyuCore/ 数据模型（Album / Track）
+scripts/
+  build-ipa.sh       一键出未签名 IPA
+  generate-icon.py   图标绘制
+project.yml          XcodeGen 工程定义（Bundle ID com.luotong.tingyufm，iOS 17+）
+```
