@@ -342,7 +342,7 @@ private struct PillView: View {
     }
 }
 
-/// 歌曲下载：未开通跳赞赏页，赞赏后站长在后台开通、发开通码；
+/// 歌曲下载：填邮箱走虎皮椒支付，回调自动开通；赞赏+开通码兜底。
 /// 已开通直接下载服务器原文件到 App 内，可再分享保存到「文件」。
 private struct DownloadView: View {
     let track: Track
@@ -389,7 +389,9 @@ private struct DownloadView: View {
                 }
             } else {
                 Text("歌曲下载为付费功能").font(.title3.bold())
-                Text("《\(track.title)》下载需付费开通。\n赞赏后联系站长开通，拿到开通码填在下面。")
+                Text(access.payEnabled
+                     ? "《\(track.title)》下载需付费开通。\n填邮箱付款后自动开通，无需联系站长。"
+                     : "《\(track.title)》下载需付费开通。\n赞赏后联系站长开通，拿到开通码填在下面。")
                     .font(.subheadline).foregroundStyle(Color.sub)
                     .multilineTextAlignment(.center)
                 TextField("邮箱", text: $email)
@@ -401,6 +403,19 @@ private struct DownloadView: View {
                     .textInputAutocapitalization(.characters).autocorrectionDisabled()
                     .padding(.horizontal, 14).frame(height: 48)
                     .background(Color.white, in: .rect(cornerRadius: 12))
+                if access.payEnabled {
+                    Button { pay() } label: {
+                        Label(busy ? "处理中…" : "微信 / 支付宝支付 ¥\(String(format: "%.2f", Double(access.payPriceCents) / 100)) 开通\(access.payDays == 0 ? "永久" : " \(access.payDays) 天")",
+                              systemImage: "creditcard.fill")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Color.brand, in: .capsule)
+                    }.disabled(busy || email.isEmpty)
+                    Button { checkPaid() } label: {
+                        Text("已付款，检查开通").font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.brand)
+                    }.disabled(busy)
+                }
                 Button { redeem() } label: {
                     Text(busy ? "开通中…" : "输入开通码开通")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
@@ -421,13 +436,40 @@ private struct DownloadView: View {
         }
         .foregroundStyle(Color.ink)
         .padding(24)
-        .presentationDetents([.height(520)])
+        .presentationDetents([.height(640)])
         .presentationDragIndicator(.visible)
         .task {
             if email.isEmpty {
                 email = access.downloadEmail.isEmpty ? access.email : access.downloadEmail
             }
             await access.refreshDownloadStatus()
+            await access.refreshPayConfig()
+            if !access.downloadActive { await access.pollPayStatus() }
+        }
+    }
+
+    private func pay() {
+        busy = true; message = ""
+        Task {
+            do {
+                let url = try await access.createPayOrder(email: email)
+                openURL(url)
+                message = "已打开支付页，付款后回到这里会自动开通"
+                for _ in 0..<60 {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    if await access.pollPayStatus() { message = ""; break }
+                }
+            } catch { message = error.localizedDescription }
+            busy = false
+        }
+    }
+
+    private func checkPaid() {
+        busy = true; message = ""
+        Task {
+            if await access.pollPayStatus() { message = "" }
+            else { message = "还没查到付款，刚付完等几秒再点" }
+            busy = false
         }
     }
 

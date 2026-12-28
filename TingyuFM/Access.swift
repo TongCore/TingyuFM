@@ -6,9 +6,16 @@ import TingyuCore
     @Published var email = UserDefaults.standard.string(forKey: "tingyu.email") ?? ""
     @Published var loggedIn = false
     @Published var message = ""
-    /// 下载开通：赞赏后站长在后台按邮箱开通、发开通码，App 输码换下载令牌。
+    /// 下载开通：虎皮椒支付回调自动开通；赞赏+开通码兜底。
     @Published var downloadEmail = UserDefaults.standard.string(forKey: "tingyu.downloadEmail") ?? ""
     @Published var downloadActive = false
+    /// 虎皮椒支付配置（服务器下发，不含任何密钥）
+    @Published var payEnabled = false
+    @Published var payPriceCents = 0
+    @Published var payDays = 365
+    private var payOrderId = UserDefaults.standard.string(forKey: "tingyu.payOrderId") ?? ""
+    private var payClaim = UserDefaults.standard.string(forKey: "tingyu.payClaim") ?? ""
+
     @Published var downloadExpiresAt: Double? = {
         let value = UserDefaults.standard.double(forKey: "tingyu.downloadExpiresAt")
         return value > 0 ? value : nil
@@ -131,6 +138,65 @@ import TingyuCore
         downloadEmail = json["email"] as? String ?? downloadEmail
         downloadExpiresAt = json["expiresAt"] as? Double
         UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
+    }
+
+
+    // MARK: - 虎皮椒支付自动开通（密钥只在服务器，App 只拿支付链接）
+
+    func refreshPayConfig() async {
+        guard let (data, response) = try? await URLSession.shared.data(
+                from: URL(string: downloadBase + "/pay/config")!),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else { return }
+        payEnabled = json["enabled"] as? Bool ?? false
+        payPriceCents = json["priceCents"] as? Int ?? 0
+        payDays = json["days"] as? Int ?? 365
+    }
+
+    /// 下单，返回虎皮椒支付链接（微信/支付宝）。订单与 claim 存本地，付完轮询开通。
+    func createPayOrder(email: String) async throws -> URL {
+        var request = URLRequest(url: URL(string: downloadBase + "/pay/create")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: ["email": email.trimmingCharacters(in: .whitespaces).lowercased()])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let orderId = json["orderId"] as? String,
+              let claim = json["claim"] as? String,
+              let payURL = URL(string: json["payUrl"] as? String ?? "") else {
+            throw downloadError(data, "支付下单失败，稍后再试")
+        }
+        payOrderId = orderId; payClaim = claim
+        UserDefaults.standard.set(orderId, forKey: "tingyu.payOrderId")
+        UserDefaults.standard.set(claim, forKey: "tingyu.payClaim")
+        return payURL
+    }
+
+    /// 轮询订单：回调开通后拿到下载令牌。返回 true 表示已开通。
+    @discardableResult
+    func pollPayStatus() async -> Bool {
+        guard !payOrderId.isEmpty, !payClaim.isEmpty else { return false }
+        var request = URLRequest(url: URL(string: downloadBase + "/pay/status")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(
+            withJSONObject: ["orderId": payOrderId, "claim": payClaim])
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              json["paid"] as? Bool == true,
+              let newToken = json["token"] as? String else { return false }
+        downloadToken = newToken
+        downloadEmail = json["email"] as? String ?? downloadEmail
+        downloadExpiresAt = json["expiresAt"] as? Double
+        downloadActive = true
+        UserDefaults.standard.set(downloadToken, forKey: "tingyu.downloadToken")
+        UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
+        UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
+        return true
     }
 
     /// 下载服务器原文件到 App 的 Documents/Downloads，返回本地文件地址。

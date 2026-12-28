@@ -30,8 +30,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.luotong.tingyufm
         PRODUCT_NAME: TingyuFM
-        MARKETING_VERSION: "1.3.9"
-        CURRENT_PROJECT_VERSION: "13"
+        MARKETING_VERSION: "1.4.0"
+        CURRENT_PROJECT_VERSION: "14"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1,2"
         DEVELOPMENT_TEAM: ""

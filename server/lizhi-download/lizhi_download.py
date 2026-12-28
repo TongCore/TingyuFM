@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """荔枝音乐下载开通后台 + 下载接口（独立端口 3022，只绑本机，nginx 反代）。
 
-流程：用户在 App 点下载 -> 未开通跳赞赏页 -> 赞赏后联系站长 ->
-站长在本后台按邮箱+期限开通，生成开通码发给用户 ->
-用户在 App 输入邮箱+开通码 -> 拿到下载令牌 -> 直接下载服务器原文件。
+流程：用户在 App 点下载 -> 填邮箱走虎皮椒支付（微信/支付宝）->
+虎皮椒回调本服务验签 -> 自动按邮箱开通下载 -> App 轮询拿到下载令牌。
+赞赏+开通码保留为兜底：站长在本后台按邮箱+期限开通，生成开通码发给用户。
+
+虎皮椒密钥（appid/appsecret）由站长登录本后台录入，只存服务器数据库、
+永不回显、永不进聊天/仓库；未录入或未设定价时支付入口关闭。
 
 安全：
 - 后台密码与音乐站后台同一个（只存 SHA256，见 /etc/lizhi-download.env）。
@@ -18,11 +21,13 @@ import json
 import os
 import re
 import secrets
+import urllib.request
+import urllib.error
 import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 PORT = int(os.environ.get("LIZHI_DOWNLOAD_PORT", "3022"))
 DB_PATH = os.environ.get("LIZHI_DOWNLOAD_DB", "/var/lib/lizhi-download/db.sqlite")
@@ -74,6 +79,21 @@ def db() -> sqlite3.Connection:
       token_hash TEXT PRIMARY KEY,
       expires_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS settings(
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS orders(
+      trade_order_id TEXT PRIMARY KEY,
+      email TEXT NOT NULL,
+      amount_cents INTEGER NOT NULL,
+      days INTEGER NOT NULL,
+      claim_hash TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      transaction_id TEXT NOT NULL DEFAULT '',
+      created_at INTEGER NOT NULL,
+      paid_at INTEGER
+    );
     CREATE TABLE IF NOT EXISTS attempts(
       key TEXT PRIMARY KEY,
       count INTEGER NOT NULL DEFAULT 0,
@@ -120,6 +140,62 @@ def recordings() -> frozenset:
     return _catalog_cache["ids"]
 
 
+
+# ---------- 虎皮椒支付 ----------
+XUNHU_API = os.environ.get("XUNHU_API", "https://api.xunhupay.com/payment/do.html")
+PUBLIC_BASE = os.environ.get("LIZHI_PUBLIC_BASE", "https://music.xn--1lqq7iexp1vp.com")
+
+
+def get_setting(conn, key: str) -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else ""
+
+
+def pay_config(conn) -> dict:
+    """虎皮椒配置：后台录入，只存服务器。secret 永不对外返回。"""
+    try:
+        price_cents = int(get_setting(conn, "xunhu_price_cents") or 0)
+    except ValueError:
+        price_cents = 0
+    try:
+        days = int(get_setting(conn, "xunhu_days") or 365)
+    except ValueError:
+        days = 365
+    appid = get_setting(conn, "xunhu_appid")
+    secret = get_setting(conn, "xunhu_appsecret")
+    return {"appid": appid, "secret": secret, "price_cents": price_cents,
+            "days": days, "enabled": bool(appid and secret and price_cents > 0)}
+
+
+def xunhu_hash(params: dict, secret: str) -> str:
+    """虎皮椒签名：非空参数按名 ASCII 排序拼 k=v&...，末尾直接接 appsecret，MD5 小写。"""
+    pairs = [f"{k}={params[k]}" for k in sorted(params)
+             if k != "hash" and params[k] not in ("", None)]
+    return hashlib.md5(("&".join(pairs) + secret).encode()).hexdigest()
+
+
+def grant_for_payment(conn, email: str, days: int, note: str):
+    """支付成功自动开通：已有未过期开通则顺延，停用的恢复。"""
+    row = conn.execute("SELECT * FROM grants WHERE email=?", (email,)).fetchone()
+    if days == 0:
+        expires = None
+    elif row and row["expires_at"] is not None and row["expires_at"] > now() and not row["revoked"]:
+        expires = row["expires_at"] + days * 86400
+    else:
+        expires = now() + days * 86400
+    if row:
+        # 保留原开通码（用户可能还在用），只延期限/恢复
+        conn.execute("UPDATE grants SET expires_at=?,note=?,revoked=0,updated_at=? WHERE id=?",
+                     (expires, note, now(), row["id"]))
+        return row["id"], expires
+    code = make_code()
+    cur = conn.execute(
+        "INSERT INTO grants(email,code_hash,expires_at,note,created_at,updated_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (email, sha(normalize_code(code)), expires, note, now(), now()))
+    return cur.lastrowid, expires
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LizhiDownload/1.0"
 
@@ -151,6 +227,23 @@ class Handler(BaseHTTPRequestHandler):
             return value if isinstance(value, dict) else {}
         except (ValueError, UnicodeDecodeError):
             return {}
+
+    def read_form(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 65536:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        return {k: v[0] for k, v in parse_qs(raw).items()}
+
+    def send_text(self, status: int, text: str, content_type="text/plain; charset=utf-8"):
+        body = text.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
 
     def fail(self, status: int, message: str):
         self.send_json(status, {"ok": False, "error": message})
@@ -216,23 +309,52 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_status()
         elif path == "/download-api/file":
             self.handle_file()
+        elif path == "/download-api/pay/config":
+            cfg = pay_config(db())
+            self.send_json(200, {"ok": True, "enabled": cfg["enabled"],
+                                 "priceCents": cfg["price_cents"], "days": cfg["days"]})
+        elif path == "/download-api/pay/return":
+            self.send_text(200, "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                           "<title>荔枝音乐</title></head><body style=\"font-family:-apple-system,"
+                           "'PingFang SC',sans-serif;text-align:center;padding:64px 24px\">"
+                           "<h2>支付处理中</h2><p>回到荔枝音乐 App，下载会自动开通。</p>"
+                           "</body></html>", "text/html; charset=utf-8")
         elif path == "/download-api/admin/list":
             conn = db()
             if self.require_admin(conn):
                 rows = conn.execute("SELECT * FROM grants ORDER BY updated_at DESC").fetchall()
-                self.send_json(200, {"ok": True, "grants": [grant_public(r) for r in rows]})
+                orders = conn.execute(
+                    "SELECT trade_order_id,email,amount_cents,days,status,created_at,paid_at "
+                    "FROM orders ORDER BY created_at DESC LIMIT 50").fetchall()
+                cfg = pay_config(conn)
+                self.send_json(200, {
+                    "ok": True, "grants": [grant_public(r) for r in rows],
+                    "orders": [dict(r) for r in orders],
+                    "pay": {"enabled": cfg["enabled"], "priceCents": cfg["price_cents"],
+                            "days": cfg["days"],
+                            "appidMasked": (cfg["appid"][:4] + "****" + cfg["appid"][-2:])
+                            if len(cfg["appid"]) > 6 else ("已录入" if cfg["appid"] else ""),
+                            "secretSet": bool(cfg["secret"])}})
         else:
             self.fail(404, "not_found")
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/download-api/pay/notify":
+            return self.handle_pay_notify(self.read_form())
         body = self.read_json()
+        if path == "/download-api/pay/create":
+            return self.handle_pay_create(body)
+        if path == "/download-api/pay/status":
+            return self.handle_pay_status(body)
         if path == "/download-api/admin/login":
             self.handle_login(body)
         elif path == "/download-api/redeem":
             self.handle_redeem(body)
         elif path in ("/download-api/admin/grant", "/download-api/admin/revoke",
-                      "/download-api/admin/regenerate", "/download-api/admin/logout"):
+                      "/download-api/admin/regenerate", "/download-api/admin/logout",
+                      "/download-api/admin/pay-config"):
             conn = db()
             if not self.require_admin(conn):
                 return
@@ -242,6 +364,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.handle_revoke(conn, body)
             elif path.endswith("/regenerate"):
                 self.handle_regenerate(conn, body)
+            elif path.endswith("/pay-config"):
+                self.handle_pay_config(conn, body)
             else:
                 cookie = self.headers.get("Cookie") or ""
                 match = re.search(r"(?:^|;\s*)lizhi_admin=([^;]+)", cookie)
@@ -328,6 +452,142 @@ class Handler(BaseHTTPRequestHandler):
         conn.commit()
         row = conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
         self.send_json(200, {"ok": True, "code": code, "grant": grant_public(row)})
+
+    # ---------- 虎皮椒支付 ----------
+    def handle_pay_config(self, conn, body):
+        """站长在后台录入虎皮椒 appid/appsecret/价格/天数。密钥只存服务器，不回显。"""
+        appid = str(body.get("appid") or "").strip()
+        secret = str(body.get("appsecret") or "").strip()
+        price = body.get("priceCents")
+        days = body.get("days")
+        if price is not None:
+            if not isinstance(price, int) or price < 0 or price > 1000000:
+                return self.fail(400, "价格不对（单位：分）")
+            conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_price_cents',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(price),))
+        if days is not None:
+            if days not in ALLOWED_DAYS:
+                return self.fail(400, "期限只能选永久/30/90/365 天")
+            conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_days',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(days),))
+        if appid:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", appid):
+                return self.fail(400, "appid 格式不对")
+            conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_appid',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (appid,))
+        if secret:
+            if len(secret) < 8 or len(secret) > 128:
+                return self.fail(400, "appsecret 长度不对")
+            conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_appsecret',?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (secret,))
+        conn.commit()
+        cfg = pay_config(conn)
+        self.send_json(200, {"ok": True, "enabled": cfg["enabled"],
+                             "priceCents": cfg["price_cents"], "days": cfg["days"],
+                             "secretSet": bool(cfg["secret"])})
+
+    def handle_pay_create(self, body):
+        conn = db()
+        cfg = pay_config(conn)
+        if not cfg["enabled"]:
+            return self.fail(503, "支付还没开通，请用赞赏+开通码，或联系站长")
+        email = str(body.get("email") or "").strip().lower()
+        if not EMAIL_RE.match(email):
+            return self.fail(400, "先填邮箱，支付后按邮箱自动开通")
+        key = "paycreate:" + self.client_ip()
+        if self.attempt_blocked(conn, key):
+            return self.fail(429, "下单太频繁，稍后再试")
+        self.attempt_fail(conn, key, limit=20, lock_seconds=3600)
+        order_id = "LZ" + time.strftime("%Y%m%d%H%M%S") + secrets.token_hex(4).upper()
+        claim = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO orders(trade_order_id,email,amount_cents,days,claim_hash,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (order_id, email, cfg["price_cents"], cfg["days"], sha(claim), now()))
+        conn.commit()
+        params = {
+            "version": "1.1",
+            "appid": cfg["appid"],
+            "trade_order_id": order_id,
+            "total_fee": f"{cfg['price_cents'] / 100:.2f}",
+            "title": "荔枝音乐歌曲下载开通",
+            "time": str(now()),
+            "notify_url": PUBLIC_BASE + "/download-api/pay/notify",
+            "return_url": PUBLIC_BASE + "/download-api/pay/return",
+            "nonce_str": secrets.token_hex(8),
+            "plugins": "lizhi-music",
+            "attach": email,
+        }
+        params["hash"] = xunhu_hash(params, cfg["secret"])
+        try:
+            req = urllib.request.Request(
+                XUNHU_API, data=urlencode(params).encode(),
+                headers={"Content-Type": "application/x-www-form-urlencoded",
+                         "User-Agent": "LizhiMusic/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                result = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception:
+            return self.fail(502, "支付下单失败，稍后再试")
+        if str(result.get("errcode")) != "0" or not (result.get("url") or result.get("url_qrcode")):
+            return self.fail(502, "支付下单失败：" + str(result.get("errmsg") or "渠道返回异常")[:60])
+        self.send_json(200, {"ok": True, "orderId": order_id, "claim": claim,
+                             "payUrl": result.get("url") or result.get("url_qrcode"),
+                             "qrUrl": result.get("url_qrcode") or "",
+                             "priceCents": cfg["price_cents"], "days": cfg["days"]})
+
+    def handle_pay_notify(self, form):
+        conn = db()
+        cfg = pay_config(conn)
+        if not cfg["secret"]:
+            return self.send_text(503, "not configured")
+        provided = str(form.get("hash") or "")
+        if not provided or not hmac.compare_digest(xunhu_hash(form, cfg["secret"]), provided):
+            return self.send_text(403, "bad sign")
+        if str(form.get("appid") or "") != cfg["appid"]:
+            return self.send_text(403, "bad appid")
+        if str(form.get("status") or "") != "OD":
+            return self.send_text(200, "success")  # 非完成状态不开通，仍确认收到
+        order = conn.execute("SELECT * FROM orders WHERE trade_order_id=?",
+                             (str(form.get("trade_order_id") or ""),)).fetchone()
+        if not order:
+            return self.send_text(404, "order not found")
+        try:
+            paid_cents = round(float(form.get("total_fee") or 0) * 100)
+        except ValueError:
+            paid_cents = -1
+        if paid_cents != order["amount_cents"]:
+            return self.send_text(400, "amount mismatch")
+        if order["status"] == "paid":
+            return self.send_text(200, "success")  # 幂等：重复回调不重复顺延
+        grant_for_payment(conn, order["email"], order["days"],
+                          "虎皮椒 " + order["trade_order_id"])
+        conn.execute("UPDATE orders SET status='paid',paid_at=?,transaction_id=? "
+                     "WHERE trade_order_id=?",
+                     (now(), str(form.get("transaction_id") or "")[:64],
+                      order["trade_order_id"]))
+        conn.commit()
+        return self.send_text(200, "success")
+
+    def handle_pay_status(self, body):
+        conn = db()
+        order = conn.execute("SELECT * FROM orders WHERE trade_order_id=?",
+                             (str(body.get("orderId") or ""),)).fetchone()
+        claim = str(body.get("claim") or "")
+        if not order or not hmac.compare_digest(sha(claim), order["claim_hash"]):
+            return self.fail(404, "订单不存在")
+        if order["status"] != "paid":
+            return self.send_json(200, {"ok": True, "paid": False})
+        grant = conn.execute("SELECT * FROM grants WHERE email=?",
+                             (order["email"],)).fetchone()
+        if not grant or grant["revoked"]:
+            return self.fail(401, "下载未开通或已停用")
+        token = secrets.token_urlsafe(32)
+        conn.execute("INSERT INTO tokens(token_hash,grant_id,created_at) VALUES(?,?,?)",
+                     (sha(token), grant["id"], now()))
+        conn.execute("UPDATE grants SET redeemed_at=? WHERE id=?", (now(), grant["id"]))
+        conn.commit()
+        self.send_json(200, {"ok": True, "paid": True, "token": token,
+                             "email": order["email"], "expiresAt": grant["expires_at"]})
 
     # ---------- App ----------
     def handle_redeem(self, body):
@@ -474,6 +734,24 @@ border:1px dashed #e8b34b;border-radius:12px;padding:14px;text-align:center;marg
 <div class="meta">用户在 App 点下载，输入邮箱+开通码即可下载。重复开通同一邮箱会换新码，旧码作废。</div></div>
 <div id="grantMsg" class="msg"></div></div>
 
+<div class="card"><strong>虎皮椒支付（自动开通）</strong>
+<div class="meta" id="payState" style="margin-top:8px">读取中…</div>
+<label for="payAppid">虎皮椒 appid（支付渠道 ID）</label>
+<input id="payAppid" type="text" autocomplete="off" placeholder="在虎皮椒后台「我的支付渠道」里">
+<label for="paySecret">虎皮椒 appsecret（只存服务器，不回显；留空不改）</label>
+<input id="paySecret" type="password" autocomplete="new-password" placeholder="留空表示不修改">
+<label for="payPrice">价格（元）</label>
+<input id="payPrice" type="number" min="0" step="0.01" inputmode="decimal" placeholder="如 9.90">
+<label for="payDays">开通期限</label>
+<select id="payDays"><option value="0">永久</option><option value="30">30 天</option>
+<option value="90">90 天</option><option value="365" selected>365 天</option></select>
+<button id="paySave" class="primary">保存支付配置</button>
+<div class="meta">回调地址已内置：https://music.xn--1lqq7iexp1vp.com/download-api/pay/notify<br>
+用户在 App 填邮箱付款，回调验签通过后自动按邮箱开通；赞赏+开通码仍可兜底。</div>
+<div id="payMsg" class="msg"></div></div>
+
+<div class="card"><strong>支付订单</strong><div id="orders"></div></div>
+
 <div class="card"><strong>已开通名单</strong><div id="list"></div></div>
 </section></main>
 <script>
@@ -493,6 +771,20 @@ async function load(){
     const d=await api('/download-api/admin/list');
     $('loginCard').classList.add('hidden');$('panel').classList.remove('hidden');
     $('logout').classList.remove('hidden');
+    const pay=d.pay||{};
+    $('payState').textContent=pay.enabled
+      ?('已启用：¥'+(pay.priceCents/100).toFixed(2)+' / '+(pay.days?pay.days+' 天':'永久')
+        +'，appid '+pay.appidMasked+'，appsecret 已录入')
+      :('未启用'+(pay.appidMasked?'，appid '+pay.appidMasked:'')
+        +(pay.secretSet?'，appsecret 已录入':'，appsecret 未录入')
+        +(pay.priceCents?'，价格 ¥'+(pay.priceCents/100).toFixed(2):'，价格未设'));
+    if(pay.priceCents) $('payPrice').value=(pay.priceCents/100).toFixed(2);
+    $('payDays').value=String(pay.days??365);
+    $('orders').innerHTML=(d.orders&&d.orders.length)?d.orders.map(o=>`
+      <div class="grant"><div class="row"><span class="email">${esc(o.email)}</span>
+      <span class="pill ${o.status==='paid'?'ok':'off'}">${o.status==='paid'?'已支付':'待支付'}</span></div>
+      <div class="meta">¥${(o.amount_cents/100).toFixed(2)} · ${o.days?o.days+' 天':'永久'} · ${esc(o.trade_order_id)}</div></div>`).join('')
+      :'<div class="meta" style="margin-top:12px">还没有支付订单</div>';
     $('list').innerHTML=d.grants.length?d.grants.map(g=>`
       <div class="grant"><div class="row"><span class="email">${esc(g.email)}</span>
       <span class="pill ${g.status==='已开通'?'ok':'off'}">${g.status}</span></div>
@@ -521,6 +813,14 @@ $('grant').onclick=async()=>{try{
   showCode(d.code);$('grantMsg').textContent='已开通：'+d.grant.email;
   $('grantMsg').className='msg good';load();
 }catch(e){$('grantMsg').textContent=e.message;$('grantMsg').className='msg err'}};
+$('paySave').onclick=async()=>{try{
+  const price=Math.round(parseFloat($('payPrice').value||'0')*100);
+  const d=await api('/download-api/admin/pay-config',{appid:$('payAppid').value.trim(),
+    appsecret:$('paySecret').value.trim(),priceCents:price,days:Number($('payDays').value)});
+  $('paySecret').value='';$('payAppid').value='';
+  $('payMsg').textContent=d.enabled?'支付已启用，用户付款后自动开通':'已保存，还差配置才启用';
+  $('payMsg').className='msg good';load();
+}catch(e){$('payMsg').textContent=e.message;$('payMsg').className='msg err'}};
 $('copy').onclick=async()=>{await navigator.clipboard.writeText($('codeText').textContent);
   $('copy').textContent='已复制';setTimeout(()=>$('copy').textContent='复制开通码发给用户',1500)};
 load();
