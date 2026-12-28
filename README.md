@@ -2,7 +2,7 @@
 
 听屿 FM 音乐站的 iOS App。图标是简约红色一套：珊瑚红到深红的渐变底上，一枚白粉色音符，符尾展开成一片叶子。
 
-独立仓库，结构参考轻刷（XcodeGen + 本地 Swift Package + GitHub Actions 出未签名 IPA），不改动轻刷仓库。
+独立仓库，结构和界面都参考轻刷（XcodeGen + 本地 Swift Package + GitHub Actions 出未签名 IPA；墨蓝底、双列卡片墙、顶部频道字、底部玻璃胶囊播放条），不改动轻刷仓库。
 
 ## 功能
 

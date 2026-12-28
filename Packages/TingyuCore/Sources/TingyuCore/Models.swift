@@ -8,7 +8,12 @@ public struct Track: Codable, Identifiable, Hashable {
     public let title: String
     public let cover: String
     public let trackNumber: Int
-    public var coverURL: URL? { URL(string: cover, relativeTo: URL(string: "https://xn--1lqq7iexp1vp.com"))?.absoluteURL }
+    /// 目录里存的是相对路径（/hearttrace/music/…/封面.jpg?v=…），拼成绝对地址再拉。
+    /// 之前用 relativeTo 拼，AsyncImage 拿到的一直加载不出来，封面全是灰的。
+    public var coverURL: URL? {
+        if cover.hasPrefix("http") { return URL(string: cover.replacingOccurrences(of: " ", with: "%20")) }
+        return URL(string: "https://xn--1lqq7iexp1vp.com" + cover.replacingOccurrences(of: " ", with: "%20"))
+    }
 }
 
 public struct Album: Identifiable, Hashable {
