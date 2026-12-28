@@ -310,7 +310,7 @@ private struct PillView: View {
     }
 }
 
-/// 曲目行：序号 + 歌名 + 红心 + mp3 320K + 李志 - 专辑，照歌单截图排。
+/// 曲目行：序号 + 歌名 + 红心 + 实测音质徽标 + 李志 - 专辑，照歌单截图排。
 private struct TrackRow: View {
     let number: Int
     let track: Track
@@ -332,10 +332,12 @@ private struct TrackRow: View {
                             Image(systemName: "heart.fill").font(.system(size: 11))
                                 .foregroundStyle(Color.brand)
                         }
-                        Text("mp3 320K").font(.system(size: 11))
-                            .padding(.horizontal, 6).padding(.vertical, 1)
-                            .overlay { Capsule().strokeBorder(Color.sub.opacity(0.6)) }
-                            .foregroundStyle(Color.sub)
+                        if let quality = track.qualityLabel {
+                            Text(quality).font(.system(size: 11))
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .overlay { Capsule().strokeBorder(Color.sub.opacity(0.6)) }
+                                .foregroundStyle(Color.sub)
+                        }
                         Text("李志 - \(track.album)").font(.system(size: 13))
                             .foregroundStyle(Color.sub).lineLimit(1)
                     }
@@ -375,7 +377,7 @@ struct AlbumView: View {
                             .clipShape(.rect(cornerRadius: 10))
                         VStack(alignment: .leading, spacing: 6) {
                             Text(album.name).font(.system(size: 21, weight: .semibold)).lineLimit(2)
-                            Text("李志 · \(album.tracks.count) 首")
+                            Text("李志 · \(album.tracks.count) 首" + (album.qualitySummary.map { " · \($0)" } ?? ""))
                                 .font(.system(size: 13)).foregroundStyle(Color.sub)
                             Spacer(minLength: 0)
                             HStack(spacing: 10) {
@@ -660,7 +662,11 @@ struct PlayerView: View {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(track.title).font(.system(size: 23, weight: .semibold)).lineLimit(1)
-                        Text("李志 - \(track.album)").font(.system(size: 14))
+                        Text("李志 - \(track.album)" + ([track.qualityLabel, track.qualityDetail]
+                                .compactMap { $0 }.isEmpty ? ""
+                                : " · " + [track.qualityLabel, track.qualityDetail]
+                                    .compactMap { $0 }.joined(separator: " · ")))
+                            .font(.system(size: 14))
                             .foregroundStyle(Color.ink.opacity(0.55)).lineLimit(1)
                     }
                     Spacer(minLength: 4)

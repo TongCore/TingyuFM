@@ -8,6 +8,27 @@ public struct Track: Codable, Identifiable, Hashable {
     public let title: String
     public let cover: String
     public let trackNumber: Int
+    /// 服务器原文件实测音质（2026-12-29 逐首解析文件头/帧得来，不是估的）：
+    /// format/codec 如 MP3、M4A/AAC；bitrateKbps 为实际平均码率，vbr 时为平均值。
+    public let format: String?
+    public let codec: String?
+    public let bitrateKbps: Int?
+    public let sampleRate: Int?
+    public let channels: Int?
+    public let vbr: Bool?
+
+    /// 曲目行徽标，如「MP3 320K」「MP3 VBR ~138K」「AAC 96K」；没实测数据就不标。
+    public var qualityLabel: String? {
+        guard let codec, let bitrateKbps else { return nil }
+        return vbr == true ? "\(codec) VBR ~\(bitrateKbps)K" : "\(codec) \(bitrateKbps)K"
+    }
+    /// 播放页明细，如「44.1kHz · 立体声」。
+    public var qualityDetail: String? {
+        guard let sampleRate, let channels else { return nil }
+        let khz = sampleRate % 1000 == 0 ? "\(sampleRate / 1000)kHz"
+            : String(format: "%.1fkHz", Double(sampleRate) / 1000)
+        return "\(khz) · \(channels == 1 ? "单声道" : "立体声")"
+    }
     /// 目录里存的是相对路径（/hearttrace/music/…/封面.jpg?v=…），拼成绝对地址再拉。
     /// 之前用 relativeTo 拼，AsyncImage 拿到的一直加载不出来，封面全是灰的。
     public var coverURL: URL? {
@@ -22,6 +43,13 @@ public struct Album: Identifiable, Hashable {
     public let name: String
     public let tracks: [Track]
     public var coverURL: URL? { tracks.first?.coverURL }
+    /// 专辑音质概览（按曲目实测）：全同一种就标那一种，混排标范围。
+    public var qualitySummary: String? {
+        let rates = tracks.compactMap(\.bitrateKbps)
+        guard let lo = rates.min(), let hi = rates.max() else { return nil }
+        let codecs = Array(Set(tracks.compactMap(\.codec))).sorted().joined(separator: "/")
+        return lo == hi ? "\(codecs) \(lo)K" : "\(codecs) \(lo)–\(hi)K"
+    }
 }
 
 public enum Catalog {
