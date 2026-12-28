@@ -342,6 +342,41 @@ private struct PillView: View {
     }
 }
 
+/// 歌曲下载付费说明：下载是付费功能，点「去赞赏」跳转赞赏页。
+/// 赞赏页不自动解锁下载，付费确认走站长名单，避免假装已开通。
+private struct DownloadPaywallView: View {
+    let track: Track
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    private let donateURL = URL(string: "https://xn--1lqq7iexp1vp.com/donate/")!
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 44)).foregroundStyle(Color.brand)
+            Text("歌曲下载为付费功能").font(.title3.bold())
+            Text("《\(track.title)》下载需付费开通。\n点下方按钮跳转赞赏页，赞赏后联系站长开通下载。")
+                .font(.subheadline).foregroundStyle(Color.sub)
+                .multilineTextAlignment(.center)
+            Button {
+                openURL(donateURL)
+            } label: {
+                Label("去赞赏页", systemImage: "heart.fill")
+                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).frame(height: 50)
+                    .background(Color.brand, in: .capsule)
+            }
+            .accessibilityLabel("跳转赞赏页")
+            Button("取消") { dismiss() }
+                .font(.subheadline).foregroundStyle(Color.sub)
+        }
+        .foregroundStyle(Color.ink)
+        .padding(24)
+        .presentationDetents([.height(340)])
+        .presentationDragIndicator(.visible)
+    }
+}
+
 /// 曲目行：序号 + 歌名 + 红心 + 实测音质徽标 + 李志 - 专辑，照歌单截图排。
 private struct TrackRow: View {
     let number: Int
@@ -349,6 +384,7 @@ private struct TrackRow: View {
     @ObservedObject var player: Player
     @ObservedObject var favorites: Favorites
     let play: () -> Void
+    @State private var showDownloadPaywall = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -378,6 +414,13 @@ private struct TrackRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
+            Button { showDownloadPaywall = true } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 17))
+                    .foregroundStyle(Color.sub)
+                    .frame(width: 38, height: 42).contentShape(.circle)
+            }
+            .accessibilityLabel("下载歌曲，付费功能")
             Button { favorites.toggle(track) } label: {
                 Image(systemName: favorites.contains(track) ? "heart.fill" : "heart")
                     .font(.system(size: 17))
@@ -388,6 +431,7 @@ private struct TrackRow: View {
         }
         .foregroundStyle(Color.ink)
         .padding(.horizontal, 16).padding(.vertical, 9)
+        .sheet(isPresented: $showDownloadPaywall) { DownloadPaywallView(track: track) }
     }
 }
 
@@ -567,6 +611,7 @@ struct PlayerView: View {
     @Binding var tab: Int
     @Environment(\.dismiss) private var dismiss
     @State private var tint = (0.85, 0.72, 0.42)
+    @State private var showDownloadPaywall = false
 
     private var currentLine: LyricLine? {
         player.lyrics.last(where: { $0.time <= player.time })
@@ -591,6 +636,9 @@ struct PlayerView: View {
             .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 18)
         }
         .preferredColorScheme(.light)
+        .sheet(isPresented: $showDownloadPaywall) {
+            if let track = player.current { DownloadPaywallView(track: track) }
+        }
         .task(id: player.current?.id) {
             guard let url = player.current?.coverURL,
                   let rgb = await CoverStore.shared.averageRGB(url) else { return }
@@ -702,6 +750,13 @@ struct PlayerView: View {
                             .foregroundStyle(Color.ink.opacity(0.55)).lineLimit(1)
                     }
                     Spacer(minLength: 4)
+                    Button { showDownloadPaywall = true } label: {
+                        Image(systemName: "arrow.down.circle")
+                            .font(.system(size: 24))
+                            .foregroundStyle(Color.ink.opacity(0.5))
+                            .frame(width: 46, height: 46).contentShape(.circle)
+                    }
+                    .accessibilityLabel("下载歌曲，付费功能")
                     Button { favorites.toggle(track) } label: {
                         Image(systemName: favorites.contains(track) ? "heart.fill" : "heart")
                             .font(.system(size: 24))
