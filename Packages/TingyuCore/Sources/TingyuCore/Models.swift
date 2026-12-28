@@ -17,8 +17,30 @@ public struct Track: Codable, Identifiable, Hashable {
     public let channels: Int?
     public let vbr: Bool?
 
-    /// 曲目行徽标只写服务器原文件的真实格式与实测码率，如「MP3 320K」「MP3 VBR ~138K」「AAC 64K」；
-    /// 不写任何档位词，没实测数据就不标。
+    /// 曲目行徽标写「高音质」之类的档位词，档位由服务器原文件实测码率决定，后面带真实码率不假标：
+    /// 无损格式（FLAC/ALAC/WAV/AIFF）标「无损音质」；≥256K「高音质」、≥160K「较高音质」、
+    /// ≥96K「普通音质」、<96K「低音质」。如「高音质 320K」「较高音质 192K」「普通音质 VBR ~138K」
+    /// 「低音质 64K」。没实测数据就不标。曲库里没有无损文件，所以不会出现「无损音质」。
+    public var qualityBadgeLabel: String? {
+        guard let bitrateKbps else { return nil }
+        let name = (codec ?? format)?.uppercased()
+        let tier: String
+        if let name, ["FLAC", "ALAC", "WAV", "AIFF"].contains(name) {
+            tier = "无损音质"
+        } else if bitrateKbps >= 256 {
+            tier = "高音质"
+        } else if bitrateKbps >= 160 {
+            tier = "较高音质"
+        } else if bitrateKbps >= 96 {
+            tier = "普通音质"
+        } else {
+            tier = "低音质"
+        }
+        let rate = vbr == true ? "VBR ~\(bitrateKbps)K" : "\(bitrateKbps)K"
+        return "\(tier) \(rate)"
+    }
+    /// 播放页音质只写服务器原文件的真实格式与实测码率，如「MP3 320K」「MP3 VBR ~138K」「AAC 64K」；
+    /// 没实测数据就不标。
     public var qualityLabel: String? {
         guard let bitrateKbps else { return nil }
         let name = codec ?? format

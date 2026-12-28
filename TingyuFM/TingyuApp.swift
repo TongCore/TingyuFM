@@ -332,7 +332,7 @@ private struct TrackRow: View {
                             Image(systemName: "heart.fill").font(.system(size: 11))
                                 .foregroundStyle(Color.brand)
                         }
-                        if let quality = track.qualityLabel {
+                        if let quality = track.qualityBadgeLabel {
                             Text(quality).font(.system(size: 11))
                                 .padding(.horizontal, 6).padding(.vertical, 1)
                                 .overlay { Capsule().strokeBorder(Color.sub.opacity(0.6)) }
