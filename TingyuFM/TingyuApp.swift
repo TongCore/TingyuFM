@@ -195,13 +195,13 @@ struct RootView: View {
             }
             .navigationBarHidden(true)
             .navigationDestination(for: Album.self) { album in
-                AlbumView(album: album, player: player, favorites: favorites) {
+                AlbumView(album: album, player: player, favorites: favorites, access: access) {
                     playerTab = 0; showPlayer = true
                 }
             }
         }
         .sheet(isPresented: $showPlayer) {
-            PlayerView(player: player, favorites: favorites, tab: $playerTab)
+            PlayerView(player: player, favorites: favorites, access: access, tab: $playerTab)
                 .presentationDetents([.large])
         }
         .sheet(isPresented: $showLogin) { LoginView(access: access) }
@@ -224,7 +224,7 @@ struct RootView: View {
                 withAnimation(.smooth(duration: 0.25)) { searching.toggle(); if !searching { query = "" } }
             }
             NavigationLink {
-                PlaylistView(tracks: favoriteTracks, player: player, favorites: favorites) {
+                PlaylistView(tracks: favoriteTracks, player: player, favorites: favorites, access: access) {
                     playerTab = 0; showPlayer = true
                 }
             } label: {
@@ -342,38 +342,113 @@ private struct PillView: View {
     }
 }
 
-/// 歌曲下载付费说明：下载是付费功能，点「去赞赏」跳转赞赏页。
-/// 赞赏页不自动解锁下载，付费确认走站长名单，避免假装已开通。
-private struct DownloadPaywallView: View {
+/// 歌曲下载：未开通跳赞赏页，赞赏后站长在后台开通、发开通码；
+/// 已开通直接下载服务器原文件到 App 内，可再分享保存到「文件」。
+private struct DownloadView: View {
     let track: Track
+    @ObservedObject var access: Access
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @State private var email = ""
+    @State private var code = ""
+    @State private var busy = false
+    @State private var message = ""
+    @State private var downloadedURL: URL?
     private let donateURL = URL(string: "https://xn--1lqq7iexp1vp.com/donate/")!
+
+    private var expiryText: String {
+        guard let ts = access.downloadExpiresAt else { return "永久" }
+        return "到期 " + Date(timeIntervalSince1970: ts)
+            .formatted(date: .abbreviated, time: .omitted)
+    }
 
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "arrow.down.circle.fill")
                 .font(.system(size: 44)).foregroundStyle(Color.brand)
-            Text("歌曲下载为付费功能").font(.title3.bold())
-            Text("《\(track.title)》下载需付费开通。\n点下方按钮跳转赞赏页，赞赏后联系站长开通下载。")
-                .font(.subheadline).foregroundStyle(Color.sub)
-                .multilineTextAlignment(.center)
-            Button {
-                openURL(donateURL)
-            } label: {
-                Label("去赞赏页", systemImage: "heart.fill")
-                    .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                    .frame(maxWidth: .infinity).frame(height: 50)
-                    .background(Color.brand, in: .capsule)
+            if access.downloadActive {
+                Text("下载已开通").font(.title3.bold())
+                Text("\(access.downloadEmail) · \(expiryText)")
+                    .font(.subheadline).foregroundStyle(Color.sub)
+                if let downloadedURL {
+                    Text("《\(track.title)》已下载").font(.subheadline)
+                    ShareLink(item: downloadedURL) {
+                        Label("保存 / 分享文件", systemImage: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Color.brand, in: .capsule)
+                    }
+                } else {
+                    Button { download() } label: {
+                        Label(busy ? "下载中…" : "下载《\(track.title)》",
+                              systemImage: "arrow.down.circle.fill")
+                            .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 50)
+                            .background(Color.brand, in: .capsule)
+                    }.disabled(busy)
+                }
+            } else {
+                Text("歌曲下载为付费功能").font(.title3.bold())
+                Text("《\(track.title)》下载需付费开通。\n赞赏后联系站长开通，拿到开通码填在下面。")
+                    .font(.subheadline).foregroundStyle(Color.sub)
+                    .multilineTextAlignment(.center)
+                TextField("邮箱", text: $email)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .keyboardType(.emailAddress)
+                    .padding(.horizontal, 14).frame(height: 48)
+                    .background(Color.white, in: .rect(cornerRadius: 12))
+                TextField("开通码，如 LZ-XXXX-XXXX-XXXX", text: $code)
+                    .textInputAutocapitalization(.characters).autocorrectionDisabled()
+                    .padding(.horizontal, 14).frame(height: 48)
+                    .background(Color.white, in: .rect(cornerRadius: 12))
+                Button { redeem() } label: {
+                    Text(busy ? "开通中…" : "输入开通码开通")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                        .frame(maxWidth: .infinity).frame(height: 50)
+                        .background(Color.brand, in: .capsule)
+                }.disabled(busy || email.isEmpty || code.isEmpty)
+                Button { openURL(donateURL) } label: {
+                    Label("去赞赏页", systemImage: "heart.fill")
+                        .font(.subheadline.weight(.semibold)).foregroundStyle(Color.brand)
+                }.accessibilityLabel("跳转赞赏页")
             }
-            .accessibilityLabel("跳转赞赏页")
+            if !message.isEmpty {
+                Text(message).font(.caption).foregroundStyle(Color.brand)
+                    .multilineTextAlignment(.center)
+            }
             Button("取消") { dismiss() }
                 .font(.subheadline).foregroundStyle(Color.sub)
         }
         .foregroundStyle(Color.ink)
         .padding(24)
-        .presentationDetents([.height(340)])
+        .presentationDetents([.height(520)])
         .presentationDragIndicator(.visible)
+        .task {
+            if email.isEmpty {
+                email = access.downloadEmail.isEmpty ? access.email : access.downloadEmail
+            }
+            await access.refreshDownloadStatus()
+        }
+    }
+
+    private func redeem() {
+        busy = true; message = ""
+        Task {
+            do {
+                try await access.redeemDownload(email: email, code: code)
+                message = ""
+            } catch { message = error.localizedDescription }
+            busy = false
+        }
+    }
+
+    private func download() {
+        busy = true; message = ""
+        Task {
+            do { downloadedURL = try await access.downloadTrack(track) }
+            catch { message = error.localizedDescription }
+            busy = false
+        }
     }
 }
 
@@ -383,8 +458,9 @@ private struct TrackRow: View {
     let track: Track
     @ObservedObject var player: Player
     @ObservedObject var favorites: Favorites
+    @ObservedObject var access: Access
     let play: () -> Void
-    @State private var showDownloadPaywall = false
+    @State private var showDownload = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -414,7 +490,7 @@ private struct TrackRow: View {
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            Button { showDownloadPaywall = true } label: {
+            Button { showDownload = true } label: {
                 Image(systemName: "arrow.down.circle")
                     .font(.system(size: 17))
                     .foregroundStyle(Color.sub)
@@ -431,7 +507,7 @@ private struct TrackRow: View {
         }
         .foregroundStyle(Color.ink)
         .padding(.horizontal, 16).padding(.vertical, 9)
-        .sheet(isPresented: $showDownloadPaywall) { DownloadPaywallView(track: track) }
+        .sheet(isPresented: $showDownload) { DownloadView(track: track, access: access) }
     }
 }
 
@@ -439,6 +515,7 @@ struct AlbumView: View {
     let album: Album
     @ObservedObject var player: Player
     @ObservedObject var favorites: Favorites
+    @ObservedObject var access: Access
     let openPlayer: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -483,7 +560,7 @@ struct AlbumView: View {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(album.tracks.enumerated()), id: \.element.id) { offset, track in
                             TrackRow(number: offset + 1, track: track,
-                                     player: player, favorites: favorites) {
+                                     player: player, favorites: favorites, access: access) {
                                 player.play(queue: album.tracks, index: offset); openPlayer()
                             }
                         }
@@ -516,6 +593,7 @@ struct PlaylistView: View {
     let tracks: [Track]
     @ObservedObject var player: Player
     @ObservedObject var favorites: Favorites
+    @ObservedObject var access: Access
     let openPlayer: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -571,7 +649,7 @@ struct PlaylistView: View {
                         LazyVStack(spacing: 0) {
                             ForEach(Array(tracks.enumerated()), id: \.element.id) { offset, track in
                                 TrackRow(number: offset + 1, track: track,
-                                         player: player, favorites: favorites) {
+                                         player: player, favorites: favorites, access: access) {
                                     player.play(queue: tracks, index: offset); openPlayer()
                                 }
                             }
@@ -608,10 +686,11 @@ struct PlaylistView: View {
 struct PlayerView: View {
     @ObservedObject var player: Player
     @ObservedObject var favorites: Favorites
+    @ObservedObject var access: Access
     @Binding var tab: Int
     @Environment(\.dismiss) private var dismiss
     @State private var tint = (0.85, 0.72, 0.42)
-    @State private var showDownloadPaywall = false
+    @State private var showDownload = false
 
     private var currentLine: LyricLine? {
         player.lyrics.last(where: { $0.time <= player.time })
@@ -636,8 +715,8 @@ struct PlayerView: View {
             .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 18)
         }
         .preferredColorScheme(.light)
-        .sheet(isPresented: $showDownloadPaywall) {
-            if let track = player.current { DownloadPaywallView(track: track) }
+        .sheet(isPresented: $showDownload) {
+            if let track = player.current { DownloadView(track: track, access: access) }
         }
         .task(id: player.current?.id) {
             guard let url = player.current?.coverURL,
@@ -725,7 +804,7 @@ struct PlayerView: View {
             LazyVStack(spacing: 0) {
                 ForEach(Array(player.queue.enumerated()), id: \.element.id) { offset, track in
                     TrackRow(number: offset + 1, track: track,
-                             player: player, favorites: favorites) {
+                             player: player, favorites: favorites, access: access) {
                         player.play(queue: player.queue, index: offset)
                     }
                 }
@@ -750,7 +829,7 @@ struct PlayerView: View {
                             .foregroundStyle(Color.ink.opacity(0.55)).lineLimit(1)
                     }
                     Spacer(minLength: 4)
-                    Button { showDownloadPaywall = true } label: {
+                    Button { showDownload = true } label: {
                         Image(systemName: "arrow.down.circle")
                             .font(.system(size: 24))
                             .foregroundStyle(Color.ink.opacity(0.5))

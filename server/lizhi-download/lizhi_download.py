@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""荔枝音乐下载开通后台 + 下载接口（独立端口 3022，只绑本机，nginx 反代）。
+
+流程：用户在 App 点下载 -> 未开通跳赞赏页 -> 赞赏后联系站长 ->
+站长在本后台按邮箱+期限开通，生成开通码发给用户 ->
+用户在 App 输入邮箱+开通码 -> 拿到下载令牌 -> 直接下载服务器原文件。
+
+安全：
+- 后台密码与音乐站后台同一个（只存 SHA256，见 /etc/lizhi-download.env）。
+- 开通码、下载令牌、后台会话都只存 SHA256，原文只出现一次。
+- 登录错 5 次锁 15 分钟；开通码兑换限速。
+- 下载文件只允许曲库目录清单内的 id，路径做 realpath 校验防穿越。
+- 不记录密码、开通码、令牌到日志。
+"""
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+
+PORT = int(os.environ.get("LIZHI_DOWNLOAD_PORT", "3022"))
+DB_PATH = os.environ.get("LIZHI_DOWNLOAD_DB", "/var/lib/lizhi-download/db.sqlite")
+MUSIC_ROOT = Path(os.environ.get("LIZHI_MUSIC_ROOT", "/www/wwwroot/hearttrace/music"))
+CATALOG_TS = Path(os.environ.get(
+    "LIZHI_CATALOG_TS",
+    "/www/tingyu-server/src/services/onlineMusic/hearttrace/catalogSnapshot.ts"))
+ADMIN_KEY_SHA256 = os.environ.get("LIZHI_ADMIN_KEY_SHA256", "")
+SESSION_TTL = 7 * 24 * 3600
+ALLOWED_DAYS = {0, 30, 90, 365}
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 去掉易混字符
+AUDIO_TYPES = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".m4a": "audio/mp4",
+               ".aac": "audio/aac", ".ogg": "audio/ogg", ".wav": "audio/wav",
+               ".opus": "audio/opus"}
+
+
+def sha(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def db() -> sqlite3.Connection:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS grants(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      email TEXT NOT NULL UNIQUE,
+      code_hash TEXT NOT NULL,
+      expires_at INTEGER,
+      note TEXT NOT NULL DEFAULT '',
+      revoked INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      redeemed_at INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS tokens(
+      token_hash TEXT PRIMARY KEY,
+      grant_id INTEGER NOT NULL REFERENCES grants(id),
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS admin_sessions(
+      token_hash TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS attempts(
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL DEFAULT 0,
+      locked_until INTEGER NOT NULL DEFAULT 0,
+      window_start INTEGER NOT NULL DEFAULT 0
+    );
+    """)
+    return conn
+
+
+def make_code() -> str:
+    groups = ["".join(secrets.choice(CODE_ALPHABET) for _ in range(4)) for _ in range(3)]
+    return "LZ-" + "-".join(groups)
+
+
+def normalize_code(value: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", value.upper())
+
+
+def grant_public(row: sqlite3.Row) -> dict:
+    expired = row["expires_at"] is not None and row["expires_at"] <= now()
+    return {
+        "id": row["id"], "email": row["email"],
+        "expiresAt": row["expires_at"], "note": row["note"],
+        "revoked": bool(row["revoked"]), "expired": expired,
+        "createdAt": row["created_at"], "redeemedAt": row["redeemed_at"],
+        "status": "已停用" if row["revoked"] else ("已过期" if expired else "已开通"),
+    }
+
+
+_catalog_cache = {"mtime": 0.0, "ids": frozenset()}
+
+
+def recordings() -> frozenset:
+    """曲库清单与音乐站同一份 catalogSnapshot，只允许清单内的 id 下载。"""
+    try:
+        mtime = CATALOG_TS.stat().st_mtime
+    except OSError:
+        return frozenset()
+    if mtime != _catalog_cache["mtime"]:
+        rows = json.loads(CATALOG_TS.read_text().split("=", 1)[1].strip().removesuffix(";"))
+        _catalog_cache.update(mtime=mtime,
+                              ids=frozenset(r["directory"] + "/" + r["file"] for r in rows))
+    return _catalog_cache["ids"]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "LizhiDownload/1.0"
+
+    def log_message(self, *_args):
+        pass  # 不记录密码、开通码、令牌
+
+    # ---------- 基础 ----------
+    def client_ip(self) -> str:
+        return self.headers.get("X-Real-IP") or self.client_address[0]
+
+    def send_json(self, status: int, payload: dict, extra_headers=None):
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > 65536:
+            return {}
+        try:
+            value = json.loads(self.rfile.read(length))
+            return value if isinstance(value, dict) else {}
+        except (ValueError, UnicodeDecodeError):
+            return {}
+
+    def fail(self, status: int, message: str):
+        self.send_json(status, {"ok": False, "error": message})
+
+    # ---------- 限速 ----------
+    def attempt_blocked(self, conn, key: str) -> bool:
+        row = conn.execute("SELECT locked_until FROM attempts WHERE key=?", (key,)).fetchone()
+        return bool(row and row["locked_until"] > now())
+
+    def attempt_fail(self, conn, key: str, limit: int, lock_seconds: int):
+        row = conn.execute("SELECT * FROM attempts WHERE key=?", (key,)).fetchone()
+        count = (row["count"] + 1) if row and now() - row["window_start"] < lock_seconds else 1
+        start = row["window_start"] if row and now() - row["window_start"] < lock_seconds else now()
+        locked = now() + lock_seconds if count >= limit else 0
+        conn.execute(
+            "INSERT INTO attempts(key,count,locked_until,window_start) VALUES(?,?,?,?) "
+            "ON CONFLICT(key) DO UPDATE SET count=excluded.count,"
+            "locked_until=excluded.locked_until,window_start=excluded.window_start",
+            (key, count, locked, start))
+        conn.commit()
+
+    def attempt_clear(self, conn, key: str):
+        conn.execute("DELETE FROM attempts WHERE key=?", (key,))
+        conn.commit()
+
+    # ---------- 后台会话 ----------
+    def admin_session_ok(self, conn) -> bool:
+        cookie = self.headers.get("Cookie") or ""
+        match = re.search(r"(?:^|;\s*)lizhi_admin=([^;]+)", cookie)
+        if not match:
+            return False
+        row = conn.execute(
+            "SELECT expires_at FROM admin_sessions WHERE token_hash=?",
+            (sha(match.group(1)),)).fetchone()
+        return bool(row and row["expires_at"] > now())
+
+    def require_admin(self, conn) -> bool:
+        if self.command == "POST" and self.headers.get("X-Requested-With") != "lizhi-admin":
+            self.fail(403, "请求不合法")
+            return False
+        if not self.admin_session_ok(conn):
+            self.fail(401, "请先登录后台")
+            return False
+        return True
+
+    # ---------- 路由 ----------
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path in ("/download-admin", "/download-admin/"):
+            body = ADMIN_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/download-api/health":
+            self.send_json(200, {"ok": True, "service": "lizhi-download", "port": PORT})
+        elif path == "/download-api/status":
+            self.handle_status()
+        elif path == "/download-api/file":
+            self.handle_file()
+        elif path == "/download-api/admin/list":
+            conn = db()
+            if self.require_admin(conn):
+                rows = conn.execute("SELECT * FROM grants ORDER BY updated_at DESC").fetchall()
+                self.send_json(200, {"ok": True, "grants": [grant_public(r) for r in rows]})
+        else:
+            self.fail(404, "not_found")
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        body = self.read_json()
+        if path == "/download-api/admin/login":
+            self.handle_login(body)
+        elif path == "/download-api/redeem":
+            self.handle_redeem(body)
+        elif path in ("/download-api/admin/grant", "/download-api/admin/revoke",
+                      "/download-api/admin/regenerate", "/download-api/admin/logout"):
+            conn = db()
+            if not self.require_admin(conn):
+                return
+            if path.endswith("/grant"):
+                self.handle_grant(conn, body)
+            elif path.endswith("/revoke"):
+                self.handle_revoke(conn, body)
+            elif path.endswith("/regenerate"):
+                self.handle_regenerate(conn, body)
+            else:
+                cookie = self.headers.get("Cookie") or ""
+                match = re.search(r"(?:^|;\s*)lizhi_admin=([^;]+)", cookie)
+                if match:
+                    conn.execute("DELETE FROM admin_sessions WHERE token_hash=?",
+                                 (sha(match.group(1)),))
+                    conn.commit()
+                self.send_json(200, {"ok": True},
+                               {"Set-Cookie": "lizhi_admin=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"})
+        else:
+            self.fail(404, "not_found")
+
+    # ---------- 后台 ----------
+    def handle_login(self, body):
+        conn = db()
+        key = "login:" + self.client_ip()
+        if self.attempt_blocked(conn, key):
+            return self.fail(429, "尝试太多，15 分钟后再试")
+        password = str(body.get("password") or "")
+        if not ADMIN_KEY_SHA256 or not hmac.compare_digest(sha(password), ADMIN_KEY_SHA256):
+            self.attempt_fail(conn, key, limit=5, lock_seconds=900)
+            return self.fail(401, "密码不对")
+        self.attempt_clear(conn, key)
+        token = secrets.token_urlsafe(32)
+        conn.execute("INSERT INTO admin_sessions(token_hash,expires_at) VALUES(?,?)",
+                     (sha(token), now() + SESSION_TTL))
+        conn.execute("DELETE FROM admin_sessions WHERE expires_at<=?", (now(),))
+        conn.commit()
+        self.send_json(200, {"ok": True}, {
+            "Set-Cookie": f"lizhi_admin={token}; Path=/; Max-Age={SESSION_TTL}; "
+                          "HttpOnly; Secure; SameSite=Strict"})
+
+    def handle_grant(self, conn, body):
+        email = str(body.get("email") or "").strip().lower()
+        days = body.get("days")
+        note = str(body.get("note") or "").strip()[:100]
+        if not EMAIL_RE.match(email):
+            return self.fail(400, "邮箱格式不对")
+        if days not in ALLOWED_DAYS:
+            return self.fail(400, "期限只能选永久/30/90/365 天")
+        code = make_code()
+        expires = None if days == 0 else now() + days * 86400
+        existing = conn.execute("SELECT id FROM grants WHERE email=?", (email,)).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE grants SET code_hash=?,expires_at=?,note=?,revoked=0,"
+                "updated_at=?,redeemed_at=NULL WHERE id=?",
+                (sha(normalize_code(code)), expires, note, now(), existing["id"]))
+            conn.execute("DELETE FROM tokens WHERE grant_id=?", (existing["id"],))
+            grant_id = existing["id"]
+        else:
+            cur = conn.execute(
+                "INSERT INTO grants(email,code_hash,expires_at,note,created_at,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (email, sha(normalize_code(code)), expires, note, now(), now()))
+            grant_id = cur.lastrowid
+        conn.commit()
+        row = conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
+        self.send_json(200, {"ok": True, "code": code, "grant": grant_public(row)})
+
+    def handle_revoke(self, conn, body):
+        grant_id = body.get("id")
+        row = conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
+        if not row:
+            return self.fail(404, "没找到这个开通记录")
+        revoked = 0 if row["revoked"] else 1
+        conn.execute("UPDATE grants SET revoked=?,updated_at=? WHERE id=?",
+                     (revoked, now(), grant_id))
+        if revoked:
+            conn.execute("DELETE FROM tokens WHERE grant_id=?", (grant_id,))
+        conn.commit()
+        row = conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
+        self.send_json(200, {"ok": True, "grant": grant_public(row)})
+
+    def handle_regenerate(self, conn, body):
+        grant_id = body.get("id")
+        row = conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
+        if not row:
+            return self.fail(404, "没找到这个开通记录")
+        code = make_code()
+        conn.execute("UPDATE grants SET code_hash=?,revoked=0,updated_at=?,redeemed_at=NULL "
+                     "WHERE id=?", (sha(normalize_code(code)), now(), grant_id))
+        conn.execute("DELETE FROM tokens WHERE grant_id=?", (grant_id,))
+        conn.commit()
+        row = conn.execute("SELECT * FROM grants WHERE id=?", (grant_id,)).fetchone()
+        self.send_json(200, {"ok": True, "code": code, "grant": grant_public(row)})
+
+    # ---------- App ----------
+    def handle_redeem(self, body):
+        conn = db()
+        email = str(body.get("email") or "").strip().lower()
+        code = normalize_code(str(body.get("code") or ""))
+        key = f"redeem:{self.client_ip()}:{email}"
+        if self.attempt_blocked(conn, key):
+            return self.fail(429, "尝试太多，稍后再试")
+        row = conn.execute("SELECT * FROM grants WHERE email=?", (email,)).fetchone()
+        valid = bool(row and not row["revoked"]
+                     and (row["expires_at"] is None or row["expires_at"] > now())
+                     and hmac.compare_digest(sha(code), row["code_hash"]))
+        if not valid:
+            self.attempt_fail(conn, key, limit=10, lock_seconds=3600)
+            return self.fail(401, "邮箱或开通码不对，或已过期/停用")
+        self.attempt_clear(conn, key)
+        token = secrets.token_urlsafe(32)
+        conn.execute("INSERT INTO tokens(token_hash,grant_id,created_at) VALUES(?,?,?)",
+                     (sha(token), row["id"], now()))
+        conn.execute("UPDATE grants SET redeemed_at=? WHERE id=?", (now(), row["id"]))
+        conn.commit()
+        self.send_json(200, {"ok": True, "token": token, "email": email,
+                             "expiresAt": row["expires_at"]})
+
+    def bearer_grant(self, conn):
+        auth = self.headers.get("Authorization") or ""
+        if not auth.startswith("Bearer "):
+            return None
+        row = conn.execute(
+            "SELECT g.* FROM tokens t JOIN grants g ON g.id=t.grant_id "
+            "WHERE t.token_hash=?", (sha(auth[7:].strip()),)).fetchone()
+        if not row or row["revoked"]:
+            return None
+        if row["expires_at"] is not None and row["expires_at"] <= now():
+            return None
+        return row
+
+    def handle_status(self):
+        conn = db()
+        row = self.bearer_grant(conn)
+        if not row:
+            return self.fail(401, "下载未开通或已过期")
+        self.send_json(200, {"ok": True, "active": True, "email": row["email"],
+                             "expiresAt": row["expires_at"]})
+
+    def handle_file(self):
+        conn = db()
+        if not self.bearer_grant(conn):
+            return self.fail(401, "下载未开通或已过期")
+        recording = (parse_qs(urlparse(self.path).query).get("id") or [""])[0]
+        if recording not in recordings():
+            return self.fail(404, "没找到这首歌")
+        # 曲库文件名本身就带 %20 字面量（如 Hey%20Jude.mp3），不能再解码
+        target = (MUSIC_ROOT / recording).resolve()
+        if MUSIC_ROOT.resolve() not in target.parents or not target.is_file():
+            return self.fail(404, "没找到这首歌")
+        size = target.stat().st_size
+        start, end, status = 0, size - 1, 200
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
+        if match and (match.group(1) or match.group(2)):
+            if match.group(1):
+                start = int(match.group(1))
+                end = min(int(match.group(2)) if match.group(2) else size - 1, size - 1)
+            else:
+                start = max(size - int(match.group(2)), 0)
+            if start > end or start >= size:
+                return self.fail(416, "invalid_range")
+            status = 206
+        filename = target.name
+        self.send_response(status)
+        self.send_header("Content-Type",
+                         AUDIO_TYPES.get(target.suffix.lower(), "application/octet-stream"))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Content-Disposition",
+                         "attachment; filename*=UTF-8''" + quote(filename))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with target.open("rb") as file:
+            file.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                chunk = file.read(min(262144, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+
+ADMIN_HTML = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>荔枝音乐 · 下载开通后台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC",sans-serif;
+background:#f6f4f2;color:#1c1a19;padding:20px 16px 48px}
+main{max-width:640px;margin:0 auto}h1{font-size:24px;margin:8px 0 4px}
+.sub{color:#8a817c;font-size:14px;margin-bottom:20px}
+.card{background:#fff;border-radius:18px;padding:18px;margin-bottom:14px;
+box-shadow:0 2px 14px rgba(60,30,20,.06)}
+label{display:block;font-size:13px;color:#8a817c;margin:12px 0 6px}
+input,select{width:100%;height:48px;border:1px solid #e6ded9;border-radius:12px;
+padding:0 14px;font-size:16px;background:#fff;color:#1c1a19}
+button{border:0;border-radius:999px;height:48px;padding:0 20px;font-size:15px;
+font-weight:600;cursor:pointer}
+.primary{background:#d92632;color:#fff;width:100%;margin-top:16px}
+.ghost{background:#f1ebe7;color:#1c1a19;height:38px;font-size:13px;padding:0 14px}
+.danger{background:#fdecec;color:#c81e2b;height:38px;font-size:13px;padding:0 14px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.grant{padding:14px 0;border-bottom:1px solid #f0e9e4}.grant:last-child{border:0}
+.email{font-weight:600;word-break:break-all}.meta{color:#8a817c;font-size:13px;margin:4px 0 10px}
+.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600}
+.ok{background:#e7f6ec;color:#177245}.off{background:#fdecec;color:#c81e2b}
+.code{font-size:22px;font-weight:700;letter-spacing:1px;background:#fff7e8;
+border:1px dashed #e8b34b;border-radius:12px;padding:14px;text-align:center;margin:12px 0}
+.msg{font-size:14px;margin-top:12px;min-height:20px}.err{color:#c81e2b}.good{color:#177245}
+.hidden{display:none}.top{display:flex;justify-content:space-between;align-items:center}
+</style></head><body><main>
+<div class="top"><div><h1>荔枝音乐</h1><div class="sub">下载开通后台</div></div>
+<button id="logout" class="ghost hidden">退出</button></div>
+
+<section id="loginCard" class="card">
+<label for="password">后台密码（和音乐站后台同一个）</label>
+<input id="password" type="password" autocomplete="current-password">
+<button id="login" class="primary">登录</button><div id="loginMsg" class="msg"></div>
+</section>
+
+<section id="panel" class="hidden">
+<div class="card"><strong>开通下载</strong>
+<label for="email">用户邮箱（App 里填的那个）</label>
+<input id="email" type="email" inputmode="email" placeholder="name@example.com">
+<label for="days">期限</label>
+<select id="days"><option value="0">永久</option><option value="30">30 天</option>
+<option value="90">90 天</option><option value="365">365 天</option></select>
+<label for="note">备注（可选，如赞赏单号）</label>
+<input id="note" type="text" placeholder="可选">
+<button id="grant" class="primary">开通并生成开通码</button>
+<div id="codeBox" class="hidden"><div class="code" id="codeText"></div>
+<button id="copy" class="ghost">复制开通码发给用户</button>
+<div class="meta">用户在 App 点下载，输入邮箱+开通码即可下载。重复开通同一邮箱会换新码，旧码作废。</div></div>
+<div id="grantMsg" class="msg"></div></div>
+
+<div class="card"><strong>已开通名单</strong><div id="list"></div></div>
+</section></main>
+<script>
+const $=id=>document.getElementById(id);
+async function api(path,body){
+  const r=await fetch(path,{method:body?'POST':'GET',
+    headers:{'Content-Type':'application/json','X-Requested-With':'lizhi-admin'},
+    body:body?JSON.stringify(body):undefined});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok) throw new Error(d.error||'请求失败');
+  return d;
+}
+function fmt(ts){return ts?new Date(ts*1000).toLocaleDateString('zh-CN'):'永久'}
+function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+async function load(){
+  try{
+    const d=await api('/download-api/admin/list');
+    $('loginCard').classList.add('hidden');$('panel').classList.remove('hidden');
+    $('logout').classList.remove('hidden');
+    $('list').innerHTML=d.grants.length?d.grants.map(g=>`
+      <div class="grant"><div class="row"><span class="email">${esc(g.email)}</span>
+      <span class="pill ${g.status==='已开通'?'ok':'off'}">${g.status}</span></div>
+      <div class="meta">到期：${fmt(g.expiresAt)}${g.note?' · '+esc(g.note):''}
+      ${g.redeemedAt?' · 已在 App 开通':' · 还没在 App 输入开通码'}</div>
+      <div class="row"><button class="ghost" onclick="regen(${g.id})">重发开通码</button>
+      <button class="${g.revoked?'ghost':'danger'}" onclick="revoke(${g.id})">
+      ${g.revoked?'恢复开通':'停用'}</button></div></div>`).join('')
+      :'<div class="meta" style="margin-top:12px">还没有开通记录</div>';
+  }catch(e){/* 未登录，停在登录卡 */}
+}
+function showCode(code){$('codeText').textContent=code;$('codeBox').classList.remove('hidden')}
+async function regen(id){try{const d=await api('/download-api/admin/regenerate',{id});
+  showCode(d.code);$('grantMsg').textContent='新开通码已生成，旧码和已登录设备作废';
+  $('grantMsg').className='msg good';load();}catch(e){alert(e.message)}}
+async function revoke(id){try{await api('/download-api/admin/revoke',{id});load();}
+  catch(e){alert(e.message)}}
+$('login').onclick=async()=>{try{await api('/download-api/admin/login',
+  {password:$('password').value});$('password').value='';load();}
+  catch(e){$('loginMsg').textContent=e.message;$('loginMsg').className='msg err'}};
+$('password').addEventListener('keydown',e=>{if(e.key==='Enter')$('login').click()});
+$('logout').onclick=async()=>{await api('/download-api/admin/logout',{});location.reload()};
+$('grant').onclick=async()=>{try{
+  const d=await api('/download-api/admin/grant',{email:$('email').value,
+    days:Number($('days').value),note:$('note').value});
+  showCode(d.code);$('grantMsg').textContent='已开通：'+d.grant.email;
+  $('grantMsg').className='msg good';load();
+}catch(e){$('grantMsg').textContent=e.message;$('grantMsg').className='msg err'}};
+$('copy').onclick=async()=>{await navigator.clipboard.writeText($('codeText').textContent);
+  $('copy').textContent='已复制';setTimeout(()=>$('copy').textContent='复制开通码发给用户',1500)};
+load();
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    if not ADMIN_KEY_SHA256:
+        raise SystemExit("LIZHI_ADMIN_KEY_SHA256 未设置，拒绝启动")
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
