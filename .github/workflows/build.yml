@@ -1,0 +1,27 @@
+name: build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build IPA
+        run: sh scripts/build-ipa.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TingyuFM
+          path: build/TingyuFM.ipa
