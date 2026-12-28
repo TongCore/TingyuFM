@@ -204,7 +204,11 @@ struct RootView: View {
             PlayerView(player: player, favorites: favorites, access: access, tab: $playerTab)
                 .presentationDetents([.large])
         }
-        .sheet(isPresented: $showLogin) { LoginView(access: access) }
+        .sheet(isPresented: $showLogin) {
+            LoginView(access: access, favorites: favorites,
+                      albumCount: albums.count,
+                      trackCount: albums.reduce(0) { $0 + $1.tracks.count })
+        }
         .task {
             if albums.isEmpty,
                let url = Bundle.main.url(forResource: "catalog", withExtension: "json"),
@@ -232,7 +236,7 @@ struct RootView: View {
                     .frame(width: 44, height: 44).contentShape(.rect)
             }.accessibilityLabel("我的歌单")
             headerButton(access.loggedIn ? "person.fill" : "person",
-                         access.loggedIn ? "已登录" : "邮箱授权") { showLogin = true }
+                         "个人中心") { showLogin = true }
         }
         .foregroundStyle(Color.ink)
         .padding(.horizontal, 16)
@@ -987,86 +991,77 @@ private struct VinylDisc: View {
     }
 }
 
+/// 个人中心：账号状态、收藏、下载开通状态（含到期时间）、清理缓存。
 struct LoginView: View {
     @ObservedObject var access: Access
+    @ObservedObject var favorites: Favorites
+    var albumCount = 0
+    var trackCount = 0
     @State private var code = ""
     @State private var cacheBytes: Int64?
     @State private var clearing = false
     @State private var confirmClear = false
+    @State private var confirmLogout = false
     @State private var clearMessage = ""
     @Environment(\.dismiss) private var dismiss
+
+    private var versionText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return build.isEmpty ? version : "\(version) (\(build))"
+    }
+
+    private var downloadExpiryText: String {
+        guard access.downloadActive else { return "赞赏后联系站长开通，拿到开通码在下载时填入" }
+        guard let ts = access.downloadExpiresAt else { return "永久有效" }
+        let date = Date(timeIntervalSince1970: ts)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月d日"
+        let days = Int(ceil(date.timeIntervalSinceNow / 86400))
+        return days > 0
+            ? "到期时间 \(formatter.string(from: date)) · 还剩 \(days) 天"
+            : "到期时间 \(formatter.string(from: date))"
+    }
 
     var body: some View {
         NavigationStack {
             ZStack {
                 Color.page.ignoresSafeArea()
-                VStack(spacing: 16) {
-                    Image(systemName: "music.note")
-                        .font(.system(size: 34, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 76, height: 76)
-                        .background(LinearGradient(colors: [Color.brand, Color(red: 0.72, green: 0.08, blue: 0.2)],
-                                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                                    in: .rect(cornerRadius: 20))
-                    Text(access.loggedIn ? "已登录" : "邮箱授权")
-                        .font(.title3.bold())
-                    Text("名单内邮箱走自有服务器直连，其余走免费通道")
-                        .font(.caption).foregroundStyle(Color.sub)
-                        .multilineTextAlignment(.center)
-
-                    field("邮箱", text: $access.email, keyboard: .emailAddress)
-                    Button { Task { await access.sendCode() } } label: {
-                        Text("发送授权码").font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity).frame(height: 48)
-                            .background(Color.white, in: .capsule)
-                    }
-                    field("6 位授权码", text: $code, keyboard: .numberPad)
-                    Button {
-                        Task { await access.verify(code: code); if access.loggedIn { dismiss() } }
-                    } label: {
-                        Text("登录").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                            .frame(maxWidth: .infinity).frame(height: 48)
-                            .background(Color.brand, in: .capsule)
-                    }
-                    if !access.message.isEmpty {
-                        Text(access.message).font(.caption).foregroundStyle(Color.sub)
-                    }
-                    if access.loggedIn {
-                        Button("退出登录", role: .destructive) { access.logout() }
-                            .foregroundStyle(Color.brand).padding(.top, 8)
-                    }
-                    Divider().padding(.top, 8)
-                    Button { confirmClear = true } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "trash")
-                            Text("清理缓存").font(.subheadline.weight(.semibold))
-                            Spacer()
-                            if clearing {
-                                ProgressView()
-                            } else {
-                                Text(cacheBytes.map {
-                                    ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
-                                } ?? "计算中")
-                                    .font(.subheadline).foregroundStyle(Color.sub)
-                            }
+                ScrollView {
+                    VStack(spacing: 16) {
+                        headerCard
+                        statsRow
+                        downloadCard
+                        if access.loggedIn {
+                            accountCard
+                        } else {
+                            loginCard
                         }
-                        .padding(.horizontal, 16).frame(height: 50)
-                        .background(Color.white, in: .rect(cornerRadius: 14))
-                        .contentShape(.rect)
+                        settingsCard
+                        if access.loggedIn {
+                            Button(role: .destructive) { confirmLogout = true } label: {
+                                Text("退出登录").font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(Color.brand)
+                                    .frame(maxWidth: .infinity).frame(height: 50)
+                                    .background(Color.white, in: .rect(cornerRadius: 14))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Text("荔枝音乐 \(versionText)")
+                            .font(.caption).foregroundStyle(Color.sub)
+                            .padding(.top, 4)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(clearing)
-                    .accessibilityLabel("清理缓存")
-                    if !clearMessage.isEmpty {
-                        Text(clearMessage).font(.caption).foregroundStyle(Color.sub)
-                    }
-                    Spacer()
+                    .foregroundStyle(Color.ink)
+                    .padding(20)
                 }
-                .foregroundStyle(Color.ink)
-                .padding(24)
+                .scrollIndicators(.hidden)
             }
             .navigationBarHidden(true)
-            .task { cacheBytes = await Task.detached { CoverStore.diskCacheBytes() }.value }
+            .task {
+                cacheBytes = await Task.detached { CoverStore.diskCacheBytes() }.value
+                await access.refreshDownloadStatus()
+            }
             .confirmationDialog("清理缓存？", isPresented: $confirmClear, titleVisibility: .visible) {
                 Button("清理缓存", role: .destructive) {
                     clearing = true
@@ -1084,8 +1079,167 @@ struct LoginView: View {
             } message: {
                 Text("只清封面等缓存，不删收藏和登录。")
             }
+            .confirmationDialog("退出登录？", isPresented: $confirmLogout, titleVisibility: .visible) {
+                Button("退出登录", role: .destructive) { access.logout() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("退出后听歌需要重新邮箱授权，收藏和下载开通不受影响。")
+            }
         }
         .preferredColorScheme(.light)
+    }
+
+    // 头部：图标 + 邮箱 + 登录状态
+    private var headerCard: some View {
+        HStack(spacing: 16) {
+            Image(systemName: "music.note")
+                .font(.system(size: 30, weight: .semibold))
+                .foregroundStyle(Color.brand)
+                .frame(width: 68, height: 68)
+                .background(Color.white, in: .rect(cornerRadius: 18))
+            VStack(alignment: .leading, spacing: 5) {
+                Text(access.loggedIn ? "个人中心" : "邮箱授权")
+                    .font(.title3.bold()).foregroundStyle(.white)
+                Text(access.email.isEmpty ? "还没登录" : access.email)
+                    .font(.subheadline).foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(1)
+                Text(access.loggedIn ? "已登录 · \(access.channelLabel)" : "未登录 · 登录后可听歌")
+                    .font(.caption).foregroundStyle(.white.opacity(0.75))
+            }
+            Spacer()
+        }
+        .padding(20)
+        .background(LinearGradient(colors: [Color.brand, Color(red: 0.72, green: 0.08, blue: 0.2)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing),
+                    in: .rect(cornerRadius: 22))
+    }
+
+    private var statsRow: some View {
+        HStack(spacing: 12) {
+            stat(value: "\(favorites.ids.count)", label: "收藏歌曲")
+            stat(value: albumCount > 0 ? "\(albumCount)" : "—", label: "专辑")
+            stat(value: trackCount > 0 ? "\(trackCount)" : "—", label: "全部歌曲")
+        }
+    }
+
+    private func stat(value: String, label: String) -> some View {
+        VStack(spacing: 4) {
+            Text(value).font(.title3.bold())
+            Text(label).font(.caption).foregroundStyle(Color.sub)
+        }
+        .frame(maxWidth: .infinity).padding(.vertical, 16)
+        .background(Color.white, in: .rect(cornerRadius: 16))
+    }
+
+    // 下载开通状态：已开通 / 未开通 + 到期时间
+    private var downloadCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.title3).foregroundStyle(Color.brand)
+                Text("歌曲下载").font(.headline)
+                Spacer()
+                Text(access.downloadActive ? "已开通" : "未开通")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(access.downloadActive
+                        ? Color(red: 0.1, green: 0.55, blue: 0.3) : Color.sub)
+                    .padding(.horizontal, 10).padding(.vertical, 5)
+                    .background(access.downloadActive
+                        ? Color(red: 0.88, green: 0.96, blue: 0.9)
+                        : Color.page, in: .capsule)
+            }
+            Text(downloadExpiryText)
+                .font(.subheadline).foregroundStyle(Color.sub)
+            if access.downloadActive, !access.downloadEmail.isEmpty {
+                Text("开通邮箱 \(access.downloadEmail)")
+                    .font(.caption).foregroundStyle(Color.sub)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(18)
+        .background(Color.white, in: .rect(cornerRadius: 18))
+    }
+
+    private var accountCard: some View {
+        VStack(spacing: 0) {
+            row(icon: "envelope", title: "邮箱", value: access.email)
+            Divider().padding(.leading, 52)
+            row(icon: "antenna.radiowaves.left.and.right", title: "播放通道", value: access.channelLabel)
+            Divider().padding(.leading, 52)
+            row(icon: "checkmark.circle", title: "登录状态", value: "已登录")
+        }
+        .background(Color.white, in: .rect(cornerRadius: 18))
+    }
+
+    private var loginCard: some View {
+        VStack(spacing: 12) {
+            Text("名单内邮箱走自有服务器直连，其余走免费通道")
+                .font(.caption).foregroundStyle(Color.sub)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            field("邮箱", text: $access.email, keyboard: .emailAddress)
+            Button { Task { await access.sendCode() } } label: {
+                Text("发送授权码").font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity).frame(height: 48)
+                    .background(Color.page, in: .capsule)
+            }
+            field("6 位授权码", text: $code, keyboard: .numberPad)
+            Button {
+                Task { await access.verify(code: code) }
+            } label: {
+                Text("登录").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                    .frame(maxWidth: .infinity).frame(height: 48)
+                    .background(Color.brand, in: .capsule)
+            }
+            if !access.message.isEmpty {
+                Text(access.message).font(.caption).foregroundStyle(Color.sub)
+            }
+        }
+        .padding(18)
+        .background(Color.white, in: .rect(cornerRadius: 18))
+    }
+
+    private var settingsCard: some View {
+        VStack(spacing: 0) {
+            Button { confirmClear = true } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "trash").frame(width: 28)
+                    Text("清理缓存").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if clearing {
+                        ProgressView()
+                    } else {
+                        Text(cacheBytes.map {
+                            ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                        } ?? "计算中")
+                            .font(.subheadline).foregroundStyle(Color.sub)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Color.sub)
+                }
+                .padding(.horizontal, 16).frame(height: 54)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .disabled(clearing)
+            .accessibilityLabel("清理缓存")
+            if !clearMessage.isEmpty {
+                Divider().padding(.leading, 52)
+                Text(clearMessage).font(.caption).foregroundStyle(Color.sub)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+        }
+        .background(Color.white, in: .rect(cornerRadius: 18))
+    }
+
+    private func row(icon: String, title: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon).frame(width: 28).foregroundStyle(Color.brand)
+            Text(title).font(.subheadline.weight(.semibold))
+            Spacer()
+            Text(value).font(.subheadline).foregroundStyle(Color.sub).lineLimit(1)
+        }
+        .padding(.horizontal, 16).frame(height: 54)
     }
 
     private func field(_ prompt: String, text: Binding<String>, keyboard: UIKeyboardType) -> some View {
@@ -1093,6 +1247,6 @@ struct LoginView: View {
             .keyboardType(keyboard)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .padding(.horizontal, 16).frame(height: 50)
-            .background(Color.white, in: .rect(cornerRadius: 14))
+            .background(Color.page, in: .rect(cornerRadius: 14))
     }
 }

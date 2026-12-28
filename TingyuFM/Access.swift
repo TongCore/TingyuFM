@@ -29,6 +29,8 @@ import TingyuCore
     private let paid = "https://music.xn--1lqq7iexp1vp.com/api/server-access"
     private let free = "https://music.xn--1lqq7iexp1vp.com/api-free/server-access"
     private var base: String { channel == "free" ? free : paid }
+    /// 个人中心显示的播放通道。
+    var channelLabel: String { channel == "free" ? "免费通道" : "自有服务器直连" }
 
     init() {
         loggedIn = !token.isEmpty && expiresAt > Date().timeIntervalSince1970 * 1000
