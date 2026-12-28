@@ -18,6 +18,7 @@ import TingyuCore
 
     @Published private(set) var songs: [Song] = []
     private var catalog: [Track] = []
+    private var backfillingLyrics = false
 
     var totalBytes: Int64 { songs.reduce(0) { $0 + $1.bytes } }
 
@@ -127,10 +128,26 @@ import TingyuCore
         }
         // 最近下载的排前面
         songs = found.sorted { $0.modified > $1.modified }
+        backfillMissingLyrics()
+    }
+
+    /// 旧版本下载的歌当时没带歌词：联网时自动补齐存本地，之后离线也有。
+    /// 断网补不上就等下次刷新再试，不挡列表和播放。
+    private func backfillMissingLyrics() {
+        guard !backfillingLyrics else { return }
+        let missing = songs.compactMap(\.track)
+            .filter { LyricsStore.cachedText(for: $0) == nil }
+        guard !missing.isEmpty else { return }
+        backfillingLyrics = true
+        Task { [weak self] in
+            for track in missing { _ = await LyricsStore.fetchAndCache(track) }
+            self?.backfillingLyrics = false
+        }
     }
 
     func delete(_ song: Song) {
         try? FileManager.default.removeItem(at: song.url)
+        if let track = song.track { LyricsStore.remove(for: track) }
         var map = Self.loadManifest()
         map[song.url.lastPathComponent] = nil
         Self.saveManifest(map)

@@ -207,6 +207,9 @@ import TingyuCore
             throw NSError(domain: "Tingyu", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "下载未开通"])
         }
+        // 歌词跟歌曲一起下：并行拉下来存本地，下载完离线播放也有歌词。
+        // 歌词拉不到不挡下载（ensure 失败只返回 nil）。
+        let lyricsTask = Task { await LyricsStore.ensure(track) }
         let encodedID = track.id.addingPercentEncoding(
             withAllowedCharacters: CharacterSet.alphanumerics) ?? track.id
         var request = URLRequest(url: URL(string: downloadBase + "/file?id=" + encodedID)!)
@@ -236,6 +239,8 @@ import TingyuCore
         try FileManager.default.moveItem(at: tempURL, to: destination)
         // 登记进本地歌曲清单，之后在「本地歌曲」里离线播放。
         LocalLibrary.shared.record(track: track, fileURL: destination)
+        // 等歌词也存好再报下载完成，免得刚下完立刻断网还是没歌词。
+        _ = await lyricsTask.value
         return destination
     }
 }

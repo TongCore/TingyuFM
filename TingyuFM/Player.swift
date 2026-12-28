@@ -99,10 +99,14 @@ import UIKit
     }
 
     private func loadLyrics(_ track: Track) async {
-        var components = URLComponents(string: "https://xn--1lqq7iexp1vp.com/api/lyrics.php")!
-        components.queryItems = [URLQueryItem(name: "a", value: track.directory), URLQueryItem(name: "n", value: String(track.trackNumber))]
-        guard let url = components.url, let (data, _) = try? await URLSession.shared.data(from: url),
-              let text = String(data: data, encoding: .utf8) else { return }
+        // 先读本地存好的歌词：下载过的歌离线也有歌词，不用等网络。
+        if let cached = LyricsStore.cachedText(for: track) {
+            guard current?.id == track.id else { return }
+            lyrics = LRC.parse(cached)
+            return
+        }
+        // 本地没有才联网拉，拉到顺手存本地，下次离线就能用。
+        guard let text = await LyricsStore.fetchAndCache(track) else { return }
         guard current?.id == track.id else { return }
         lyrics = LRC.parse(text)
     }
