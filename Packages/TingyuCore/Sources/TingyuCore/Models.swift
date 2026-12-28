@@ -17,31 +17,20 @@ public struct Track: Codable, Identifiable, Hashable {
     public let channels: Int?
     public let vbr: Bool?
 
-    /// 按各大音乐 App 通用档位（网易云/QQ音乐/酷狗一类）归档，档位由实测码率决定：
-    /// 极高（HQ）≥256K、较高 ≥160K、标准 ≥96K、流畅 <96K。
-    /// 无损（SQ/Hi-Res）只给 FLAC/ALAC/WAV 等无损格式——曲库里没有，就不标，绝不拿 320K 冒充无损。
-    public var qualityTier: String? {
-        guard let bitrateKbps else { return nil }
-        if let codec, ["FLAC", "ALAC", "WAV", "APE"].contains(codec.uppercased()) { return "无损" }
-        switch bitrateKbps {
-        case 256...: return "极高"
-        case 160...: return "较高"
-        case 96...: return "标准"
-        default: return "流畅"
-        }
-    }
-    /// 曲目行徽标，如「极高 320K」「较高 192K」「标准 128K」「流畅 64K」；没实测数据就不标。
+    /// 曲目行徽标只写服务器原文件的真实格式与实测码率，如「MP3 320K」「MP3 VBR ~138K」「AAC 64K」；
+    /// 不写任何档位词，没实测数据就不标。
     public var qualityLabel: String? {
-        guard let tier = qualityTier, let bitrateKbps else { return nil }
-        return vbr == true ? "\(tier) VBR ~\(bitrateKbps)K" : "\(tier) \(bitrateKbps)K"
+        guard let bitrateKbps else { return nil }
+        let name = codec ?? format
+        let rate = vbr == true ? "VBR ~\(bitrateKbps)K" : "\(bitrateKbps)K"
+        return name.map { "\($0) \(rate)" } ?? rate
     }
-    /// 播放页明细，如「MP3 · 44.1kHz · 立体声」。
+    /// 播放页明细，如「44.1kHz · 立体声」（格式与码率已在 qualityLabel 里，不重复）。
     public var qualityDetail: String? {
         guard let sampleRate, let channels else { return nil }
         let khz = sampleRate % 1000 == 0 ? "\(sampleRate / 1000)kHz"
             : String(format: "%.1fkHz", Double(sampleRate) / 1000)
-        let base = "\(khz) · \(channels == 1 ? "单声道" : "立体声")"
-        return codec.map { "\($0) · \(base)" } ?? base
+        return "\(khz) · \(channels == 1 ? "单声道" : "立体声")"
     }
     /// 目录里存的是相对路径（/hearttrace/music/…/封面.jpg?v=…），拼成绝对地址再拉。
     /// 之前用 relativeTo 拼，AsyncImage 拿到的一直加载不出来，封面全是灰的。
@@ -57,14 +46,16 @@ public struct Album: Identifiable, Hashable {
     public let name: String
     public let tracks: [Track]
     public var coverURL: URL? { tracks.first?.coverURL }
-    /// 专辑音质概览（按曲目实测档位）：全同档标那一档，混排标档位范围，如「音质 标准–极高」。
+    /// 专辑音质概览只写真实格式与实测码率范围，如「MP3 320K」「MP3/AAC 64–320K」。
     public var qualitySummary: String? {
-        let order = ["流畅", "标准", "较高", "极高", "无损"]
-        let tiers = tracks.compactMap(\.qualityTier)
-        guard let lo = tiers.min(by: { order.firstIndex(of: $0)! < order.firstIndex(of: $1)! }),
-              let hi = tiers.max(by: { order.firstIndex(of: $0)! < order.firstIndex(of: $1)! })
-        else { return nil }
-        return lo == hi ? "音质 \(lo)" : "音质 \(lo)–\(hi)"
+        let rates = tracks.compactMap(\.bitrateKbps)
+        guard let lo = rates.min(), let hi = rates.max() else { return nil }
+        var names: [String] = []
+        for track in tracks {
+            if let name = track.codec ?? track.format, !names.contains(name) { names.append(name) }
+        }
+        let rate = lo == hi ? "\(hi)K" : "\(lo)–\(hi)K"
+        return names.isEmpty ? rate : "\(names.joined(separator: "/")) \(rate)"
     }
 }
 
