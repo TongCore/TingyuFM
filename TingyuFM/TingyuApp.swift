@@ -1362,8 +1362,8 @@ struct OpenSourceLicensesView: View {
                         Text("TingyuFM").font(.title3.weight(.bold))
                         Text("Copyright (C) 2026 xiaotong123520")
                             .font(.subheadline).foregroundStyle(Color.sub)
-                        Link("https://github.com/xiaotong123520/TingyuFM",
-                             destination: URL(string: "https://github.com/xiaotong123520/TingyuFM")!)
+                        Link("https://github.com/TongCore/TingyuFM",
+                             destination: URL(string: "https://github.com/TongCore/TingyuFM")!)
                             .font(.subheadline)
                     }
                     Text("This program is free software: you can redistribute it and/or "
