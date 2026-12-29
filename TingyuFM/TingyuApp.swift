@@ -1358,9 +1358,25 @@ struct OpenSourceLicensesView: View {
             Color.page.ignoresSafeArea()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    Text("This app is open source under the MIT License. "
-                         + "The TingyuCore package bundled with this app is part of "
-                         + "this project and is covered by the same license.")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("TingyuFM").font(.title3.weight(.bold))
+                        Text("Copyright (C) 2026 xiaotong123520")
+                            .font(.subheadline).foregroundStyle(Color.sub)
+                        Link("https://github.com/xiaotong123520/TingyuFM",
+                             destination: URL(string: "https://github.com/xiaotong123520/TingyuFM")!)
+                            .font(.subheadline)
+                    }
+                    Text("This program is free software: you can redistribute it and/or "
+                         + "modify it under the terms of the MIT License, as published "
+                         + "in the LICENSE file of this project.")
+                        .font(.subheadline).foregroundStyle(Color.sub)
+                    Text("This program is distributed in the hope that it will be useful, "
+                         + "but WITHOUT ANY WARRANTY; without even the implied warranty "
+                         + "of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. "
+                         + "See the MIT License for more details.")
+                        .font(.subheadline).foregroundStyle(Color.sub)
+                    Text("TingyuCore is part of this project and is covered by the "
+                         + "same MIT License.")
                         .font(.subheadline).foregroundStyle(Color.sub)
                     Text("Third-Party Libraries").font(.headline)
                     Text("This app does not use any third-party open-source libraries. "
@@ -1369,7 +1385,6 @@ struct OpenSourceLicensesView: View {
                          + "UIKit, and Foundation, which are provided by Apple under "
                          + "the Apple Developer Program License Agreement.")
                         .font(.subheadline).foregroundStyle(Color.sub)
-                    Text("License").font(.headline)
                     Text(licenseText)
                         .font(.system(.footnote, design: .monospaced))
                         .textSelection(.enabled)
