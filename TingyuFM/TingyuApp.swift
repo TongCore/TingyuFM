@@ -840,6 +840,13 @@ struct PlayerView: View {
                             .foregroundStyle(Color.ink.opacity(isCurrent ? 1 : 0.42))
                             .multilineTextAlignment(.center)
                             .animation(.smooth(duration: 0.25), value: isCurrent)
+                            // 点任意一句歌词，跳到那句的时间播放；
+                            // 整行宽度都可点，不用正好点中文字。
+                            .frame(maxWidth: .infinity)
+                            .contentShape(.rect)
+                            .onTapGesture { player.seekToLyric(line) }
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityHint("跳到这句歌词播放")
                             .id(line.id)
                     }
                     if player.lyrics.isEmpty {

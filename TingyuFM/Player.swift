@@ -27,6 +27,9 @@ import UIKit
     /// 用会话 + becomeActiveIfPossible 认领，点岛才回本 App。
     private var nowPlayingSession: MPNowPlayingSession?
     private var statusObservation: NSKeyValueObservation?
+    /// 刚 seek 的目标时间与时刻：seek 落地前定时器读到的还是旧进度，
+    /// 不挡一下歌词高亮和自动滚动会先跳回去再跳回来。
+    private var seekTarget: (time: Double, at: Date)?
 
     /// 每次开始播放前重新激活音频会话。之前只在 App 启动时激活一次，
     /// 中间被别的 App 抢走后，系统仍把灵动岛 / 锁屏认成那个 App，
@@ -162,7 +165,19 @@ import UIKit
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                self.time = self.av.currentTime().seconds.isFinite ? self.av.currentTime().seconds : 0
+                let now = self.av.currentTime().seconds.isFinite ? self.av.currentTime().seconds : 0
+                if let target = self.seekTarget {
+                    // seek 还没落地（读数离目标还远且刚发不久）先别覆盖，
+                    // 免得歌词高亮 / 自动滚动和点击打架；落地或超时就放行。
+                    if abs(now - target.time) > 1.5, Date().timeIntervalSince(target.at) < 2 {
+                        // 保持 seek 时写好的目标时间
+                    } else {
+                        self.seekTarget = nil
+                        self.time = now
+                    }
+                } else {
+                    self.time = now
+                }
                 let total = self.av.currentItem?.duration.seconds ?? 0
                 let known = total.isFinite ? total : 0
                 // 时长刚解析出来时补写一次，锁屏进度条才有总长；之后系统按速率自己走。
@@ -183,7 +198,7 @@ import UIKit
 
     private func load() async {
         guard let track = current else { return }
-        error = ""; lyrics = []; time = 0; duration = 0
+        error = ""; lyrics = []; time = 0; duration = 0; seekTarget = nil
         do {
             // 已下载到本地的歌直接放本地文件：离线可听，也不走网络授权。
             if let local = LocalLibrary.localURL(for: track) {
@@ -228,9 +243,18 @@ import UIKit
     }
     func previous() { guard index > 0 else { return }; index -= 1; Task { await load() } }
     func seek(_ value: Double) {
-        av.seek(to: CMTime(seconds: value, preferredTimescale: 600))
+        seekTarget = (value, Date())
+        av.seek(to: CMTime(seconds: value, preferredTimescale: 600),
+                toleranceBefore: .zero, toleranceAfter: .zero)
         time = value
         refreshNowPlaying()
+    }
+
+    /// 点歌词：跳到那句的时间播放。暂停时点了也直接播，
+    /// 点歌词就是想听那一句，不用再按一次播放。
+    func seekToLyric(_ line: LyricLine) {
+        seek(line.time)
+        if !playing { resumePlayback() }
     }
 
     /// 歌曲 id 的稳定哈希（FNV-1a），给系统认曲目用。
