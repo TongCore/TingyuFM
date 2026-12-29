@@ -24,6 +24,7 @@
 
 曲库目录打包在 `TingyuFM/Resources/catalog.json`；音频与歌词走音乐站接口，不打包进 App；播放时拉到的歌词会存本地，下载的歌离线也有歌词。
 
+1.4.6 (20)：修灵动岛点开跳到别的 App——改用 MPNowPlayingSession 认领 Now Playing 归属（becomeActiveIfPossible，开始/恢复/真正出声时都认领），曲目信息写到 AVPlayerItem 上自动发布，远程命令改走会话的 command center。
 1.4.5 (19)：修复 1.4.4 构建失败——`LocalLibrary.folder` 是纯路径计算，标 `nonisolated` 后 `LyricsStore` 在非主线程上下文也能引用。
 
 ## 图标

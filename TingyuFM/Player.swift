@@ -22,6 +22,11 @@ import UIKit
     private var artworkTrackID: String?
     private var artworkLoadingTrackID: String?
     private var resumeAfterInterruption = false
+    /// 正式的 Now Playing 会话。只往默认 NowPlayingInfoCenter 写信息，
+    /// 系统可能仍把灵动岛归属挂在上一个 App（真机跳到玻璃助手就是这样）；
+    /// 用会话 + becomeActiveIfPossible 认领，点岛才回本 App。
+    private var nowPlayingSession: MPNowPlayingSession?
+    private var statusObservation: NSKeyValueObservation?
 
     /// 每次开始播放前重新激活音频会话。之前只在 App 启动时激活一次，
     /// 中间被别的 App 抢走后，系统仍把灵动岛 / 锁屏认成那个 App，
@@ -31,21 +36,42 @@ import UIKit
         try? AVAudioSession.sharedInstance().setActive(true)
     }
 
+    /// 认领系统 Now Playing 归属：激活音频会话 + 让会话成为 active。
+    /// 每次开始 / 恢复 / 真正出声时都认领一次，免得岛还挂在别的 App 名下。
+    private func claimNowPlaying() {
+        activateAudioSession()
+        nowPlayingSession?.becomeActiveIfPossible { [weak self] _ in
+            Task { @MainActor in self?.refreshNowPlaying() }
+        }
+    }
+
     private func startPlayback(_ track: Track, url: URL) {
         activateAudioSession()
-        av.replaceCurrentItem(with: AVPlayerItem(url: url))
+        let item = AVPlayerItem(url: url)
+        // 曲目信息也写在 item 上，会话自动发布时用的就是这一份。
+        item.nowPlayingInfo = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: "李志",
+            MPMediaItemPropertyAlbumTitle: track.album,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPMediaItemPropertyPersistentID: NSNumber(value: Self.persistentID(for: track)),
+        ]
+        av.replaceCurrentItem(with: item)
         playing = true
         // 先把播放信息写给系统再出声，灵动岛从第一刻就归本 App。
         updateNowPlaying(track)
         av.play()
+        claimNowPlaying()
         refreshNowPlaying()
     }
 
     private func resumePlayback() {
         activateAudioSession()
-        av.play()
         playing = true
         refreshNowPlaying()
+        av.play()
+        claimNowPlaying()
     }
 
     init(access: Access) {
@@ -84,7 +110,7 @@ import UIKit
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.playing, self.current != nil else { return }
-                self.activateAudioSession()
+                self.claimNowPlaying()
                 self.refreshNowPlaying()
             }
         }
@@ -95,7 +121,19 @@ import UIKit
                 else { self.next() }
             }
         }
-        let center = MPRemoteCommandCenter.shared()
+        let session = MPNowPlayingSession(players: [av])
+        session.automaticallyPublishesNowPlayingInfo = true
+        nowPlayingSession = session
+        // 真正出声（缓冲完）那一刻再认领一次：写信息时还没出声，
+        // 系统可能不转移归属，这正是点岛跳到别的 App 的原因。
+        statusObservation = av.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            guard player.timeControlStatus == .playing else { return }
+            Task { @MainActor in
+                guard let self, self.playing, self.current != nil else { return }
+                self.claimNowPlaying()
+            }
+        }
+        let center = session.remoteCommandCenter
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.resumePlayback() }
@@ -222,8 +260,8 @@ import UIKit
             MPMediaItemPropertyPersistentID: NSNumber(value: Self.persistentID(for: track)),
         ]
         if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+        (nowPlayingSession?.nowPlayingInfoCenter ?? MPNowPlayingInfoCenter.default()).nowPlayingInfo = info
+        // iOS 不看 playbackState（那是 macOS 的），播放状态靠上面的 PlaybackRate。
 
         guard let url = track.coverURL else { return }
         artworkLoadingTrackID = track.id
@@ -235,9 +273,14 @@ import UIKit
             guard let image else { return }
             await MainActor.run {
                 guard let self, self.current?.id == track.id else { return }
-                var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-                current[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = current
+                let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                var current = (nowPlayingSession?.nowPlayingInfoCenter ?? MPNowPlayingInfoCenter.default()).nowPlayingInfo ?? [:]
+                current[MPMediaItemPropertyArtwork] = artwork
+                (nowPlayingSession?.nowPlayingInfoCenter ?? MPNowPlayingInfoCenter.default()).nowPlayingInfo = current
+                if var itemInfo = av.currentItem?.nowPlayingInfo {
+                    itemInfo[MPMediaItemPropertyArtwork] = artwork
+                    av.currentItem?.nowPlayingInfo = itemInfo
+                }
                 self.artworkTrackID = track.id
             }
         }
@@ -246,7 +289,7 @@ import UIKit
     /// 播放 / 暂停 / 拖进度 / 时长就绪时只更新进度与速率，保留已写入的封面。
     private func refreshNowPlaying() {
         guard let track = current else { return }
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        var info = (nowPlayingSession?.nowPlayingInfoCenter ?? MPNowPlayingInfoCenter.default()).nowPlayingInfo ?? [:]
         // 信息还属于上一首（或还没写过）就整份重写，顺带补封面。
         if info[MPMediaItemPropertyTitle] as? String != track.title
             || info[MPMediaItemPropertyAlbumTitle] as? String != track.album {
@@ -256,8 +299,8 @@ import UIKit
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = time
         info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
         if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
+        (nowPlayingSession?.nowPlayingInfoCenter ?? MPNowPlayingInfoCenter.default()).nowPlayingInfo = info
+        // iOS 不看 playbackState（那是 macOS 的），播放状态靠上面的 PlaybackRate。
         // 封面还没补上（刚切歌就暂停等情况）时再补一次。
         if artworkTrackID != track.id, artworkLoadingTrackID != track.id,
            info[MPMediaItemPropertyArtwork] == nil {
