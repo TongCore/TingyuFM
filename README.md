@@ -24,6 +24,8 @@
 
 曲库目录打包在 `TingyuFM/Resources/catalog.json`；音频与歌词走音乐站接口，不打包进 App；播放时拉到的歌词会存本地，下载的歌离线也有歌词。
 
+1.4.10 (24)：灵动岛跳错修复，改回经典手动 Now Playing 发布（默认信息中心+共享远程命令），去掉与手动写入打架的 MPNowPlayingSession 自动发布。
+
 1.4.9 (23)：英文「Open Source Licenses」页改成顶部 App 名、Copyright、仓库链接、许可说明段落再接 MIT 全文的格式，内容为荔枝自己的归属。
 1.4.8 (22)：个人中心加英文「Open Source Licenses」页，仓库加 MIT `LICENSE`；无第三方开源库、只用 Apple 系统框架，页内写明。
 1.4.7 (21)：歌词页点任意一句跳到那句的时间播放，暂停时点了也直接播；seek 落地前挡住旧进度读数，歌词高亮和自动滚动不和点击打架。
