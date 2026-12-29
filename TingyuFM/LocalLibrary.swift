@@ -22,7 +22,8 @@ import TingyuCore
 
     var totalBytes: Int64 { songs.reduce(0) { $0 + $1.bytes } }
 
-    static var folder: URL {
+    // 纯路径计算、不碰任何状态，标 nonisolated 供 LyricsStore 等非主线程上下文用。
+    nonisolated static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Downloads", isDirectory: true)
     }

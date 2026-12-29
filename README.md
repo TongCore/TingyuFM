@@ -24,6 +24,8 @@
 
 曲库目录打包在 `TingyuFM/Resources/catalog.json`；音频与歌词走音乐站接口，不打包进 App；播放时拉到的歌词会存本地，下载的歌离线也有歌词。
 
+1.4.5 (19)：修复 1.4.4 构建失败——`LocalLibrary.folder` 是纯路径计算，标 `nonisolated` 后 `LyricsStore` 在非主线程上下文也能引用。
+
 ## 图标
 
 图标由 `scripts/generate-icon.py` 用纯 Python 内置库绘制（不需要 PIL），构建时自动生成 40–1024 全部尺寸到 `TingyuFM/Assets.xcassets/AppIcon.appiconset/`，生成的 PNG 不进仓库。想改图标就改这个脚本，本地预览：
