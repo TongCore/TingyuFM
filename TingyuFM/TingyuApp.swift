@@ -1278,6 +1278,23 @@ struct LoginView: View {
             .buttonStyle(.plain)
             .disabled(clearing)
             .accessibilityLabel("清理缓存")
+            Divider().padding(.leading, 52)
+            NavigationLink {
+                OpenSourceLicensesView()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "doc.text").frame(width: 28)
+                    Text("Open Source Licenses").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("MIT").font(.subheadline).foregroundStyle(Color.sub)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold)).foregroundStyle(Color.sub)
+                }
+                .padding(.horizontal, 16).frame(height: 54)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Open Source Licenses")
             if !clearMessage.isEmpty {
                 Divider().padding(.leading, 52)
                 Text(clearMessage).font(.caption).foregroundStyle(Color.sub)
@@ -1304,6 +1321,78 @@ struct LoginView: View {
             .textInputAutocapitalization(.never).autocorrectionDisabled()
             .padding(.horizontal, 16).frame(height: 50)
             .background(Color.page, in: .rect(cornerRadius: 14))
+    }
+}
+
+/// Open Source Licenses (English): this app is MIT licensed and uses no
+/// third-party open-source libraries, only Apple system frameworks.
+struct OpenSourceLicensesView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private let licenseText = """
+    MIT License
+
+    Copyright (c) 2026 xiaotong123520
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy \
+    of this software and associated documentation files (the "Software"), to deal \
+    in the Software without restriction, including without limitation the rights \
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell \
+    copies of the Software, and to permit persons to whom the Software is \
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all \
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR \
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, \
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE \
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER \
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, \
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE \
+    SOFTWARE.
+    """
+
+    var body: some View {
+        ZStack {
+            Color.page.ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("This app is open source under the MIT License. "
+                         + "The TingyuCore package bundled with this app is part of "
+                         + "this project and is covered by the same license.")
+                        .font(.subheadline).foregroundStyle(Color.sub)
+                    Text("Third-Party Libraries").font(.headline)
+                    Text("This app does not use any third-party open-source libraries. "
+                         + "It is built only with Apple system frameworks, including "
+                         + "SwiftUI, AVFoundation, MediaPlayer, CryptoKit, ImageIO, "
+                         + "UIKit, and Foundation, which are provided by Apple under "
+                         + "the Apple Developer Program License Agreement.")
+                        .font(.subheadline).foregroundStyle(Color.sub)
+                    Text("License").font(.headline)
+                    Text(licenseText)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(16)
+                        .background(Color.white, in: .rect(cornerRadius: 14))
+                }
+                .foregroundStyle(Color.ink)
+                .padding(20)
+            }
+            .scrollIndicators(.hidden)
+        }
+        .navigationTitle("Open Source Licenses")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarBackground(Color.page, for: .navigationBar)
+        .navigationBarBackButtonHidden(true)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.left").font(.body.weight(.semibold))
+                }.accessibilityLabel("Back")
+            }
+        }
     }
 }
 

@@ -21,9 +21,11 @@
 - **个人中心**：右上角「我」打开，显示邮箱、登录状态、播放通道、收藏/专辑/歌曲数、本地歌曲数与占用；歌曲下载显示已开通/未开通，已开通带到期时间和剩余天数（永久显示永久有效）；未登录时在个人中心里邮箱授权
 - **清理缓存**：个人中心显示缓存占用，点「清理缓存」确认后清掉封面等磁盘与内存缓存并报腾出多少；收藏、登录和本地歌曲不删，封面下次打开重新加载
 - **邮箱授权**：与音乐站同一套名单制——名单内邮箱验证后走自有服务器直连，其余走免费通道；发码、验证、退出，会话本地保存，播放前取授权音频链接
+- **开源许可（Open Source Licenses）**：个人中心「Open Source Licenses」英文页，仓库根目录 `LICENSE` 为 MIT 全文；App 无第三方开源库，只用 Apple 系统框架（SwiftUI、AVFoundation、MediaPlayer、CryptoKit、ImageIO、UIKit、Foundation），本地包 TingyuCore 是本项目代码、同 MIT
 
 曲库目录打包在 `TingyuFM/Resources/catalog.json`；音频与歌词走音乐站接口，不打包进 App；播放时拉到的歌词会存本地，下载的歌离线也有歌词。
 
+1.4.8 (22)：个人中心加英文「Open Source Licenses」页，仓库加 MIT `LICENSE`；无第三方开源库、只用 Apple 系统框架，页内写明。
 1.4.7 (21)：歌词页点任意一句跳到那句的时间播放，暂停时点了也直接播；seek 落地前挡住旧进度读数，歌词高亮和自动滚动不和点击打架。
 1.4.6 (20)：修灵动岛点开跳到别的 App——改用 MPNowPlayingSession 认领 Now Playing 归属（becomeActiveIfPossible，开始/恢复/真正出声时都认领），曲目信息写到 AVPlayerItem 上自动发布，远程命令改走会话的 command center。
 1.4.5 (19)：修复 1.4.4 构建失败——`LocalLibrary.folder` 是纯路径计算，标 `nonisolated` 后 `LyricsStore` 在非主线程上下文也能引用。
