@@ -581,7 +581,14 @@ private struct DownloadView: View {
     @Environment(\.openURL) private var openURL
     @State private var email = ""
     @State private var code = ""
-    @State private var busy = false
+    /// 只锁正在做的那件短操作（下单/检查/开通/下载）。
+    /// 下单后的到账轮询不占 busy，不然 10 分钟里检查、开通码按钮全点不了，
+    /// 首次进付费页下完单就像卡住了一样。
+    private enum BusyAction { case none, order, check, redeem, download }
+    @State private var busyAction: BusyAction = .none
+    private var busy: Bool { busyAction != .none }
+    /// 后台到账轮询是否在跑（不锁界面）
+    @State private var polling = false
     @State private var message = ""
     @State private var downloadedURL: URL?
     /// 赞赏订单实际要付的金额（分），下单后显示赞赏码
@@ -622,7 +629,7 @@ private struct DownloadView: View {
                     }
                 } else {
                     Button { download() } label: {
-                        Label(busy ? "下载中…" : "下载《\(track.title)》",
+                        Label(busyAction == .download ? "下载中…" : "下载《\(track.title)》",
                               systemImage: "arrow.down.circle.fill")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 50)
@@ -698,12 +705,12 @@ private struct DownloadView: View {
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(Color.brand)
                         }
                         Button { checkPaid() } label: {
-                            Text("已付款，检查开通").font(.subheadline.weight(.semibold))
+                            Text(busyAction == .check ? "检查中…" : "已付款，检查开通").font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color.brand)
                         }.disabled(busy)
                     } else {
                         Button { paywatch() } label: {
-                            Label(busy ? "下单中…" : "微信赞赏 \(selectedPlan?.priceText ?? "") 开通 \(selectedPlan?.title ?? "")",
+                            Label(busyAction == .order ? "下单中…" : "微信赞赏 \(selectedPlan?.priceText ?? "") 开通 \(selectedPlan?.title ?? "")",
                                   systemImage: "heart.fill")
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                                 .frame(maxWidth: .infinity).frame(height: 50)
@@ -713,19 +720,19 @@ private struct DownloadView: View {
                 }
                 if access.payEnabled {
                     Button { pay() } label: {
-                        Label(busy ? "处理中…" : "微信 / 支付宝支付 \(selectedPlan?.priceText ?? "") 开通 \(selectedPlan?.title ?? "")",
+                        Label(busyAction == .order ? "处理中…" : "微信 / 支付宝支付 \(selectedPlan?.priceText ?? "") 开通 \(selectedPlan?.title ?? "")",
                               systemImage: "creditcard.fill")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 50)
                             .background(Color.brand, in: .capsule)
                     }.disabled(busy || email.isEmpty)
                     Button { checkPaid() } label: {
-                        Text("已付款，检查开通").font(.subheadline.weight(.semibold))
+                        Text(busyAction == .check ? "检查中…" : "已付款，检查开通").font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.brand)
                     }.disabled(busy)
                 }
                 Button { redeem() } label: {
-                    Text(busy ? "开通中…" : "输入开通码开通")
+                    Text(busyAction == .redeem ? "开通中…" : "输入开通码开通")
                         .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                         .frame(maxWidth: .infinity).frame(height: 50)
                         .background(Color.brand, in: .capsule)
@@ -756,69 +763,91 @@ private struct DownloadView: View {
                 email = access.email
             }
             if downloadedURL == nil { downloadedURL = LocalLibrary.localURL(for: track) }
-            await access.refreshDownloadStatus()
-            await access.refreshPayConfig()
+            // 两个刷新并行，首次进页面别串行等，免得付费按钮半天不出来像卡住
+            async let status: Void = access.refreshDownloadStatus()
+            async let config: Void = access.refreshPayConfig()
+            _ = await (status, config)
             if !access.downloadActive { await access.pollPayStatus() }
         }
     }
 
+    /// 到账轮询放后台跑，不锁界面：轮询期间保存赞赏码、打开微信、
+    /// 复制邮箱、检查开通、输开通码都能点。重复下单不叠加轮询。
+    private func startPolling(times: Int) {
+        guard !polling else { return }
+        polling = true
+        Task {
+            for _ in 0..<times {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if access.downloadActive { break }
+                if await access.pollPayStatus() { message = ""; break }
+            }
+            polling = false
+        }
+    }
+
     private func pay() {
-        busy = true; message = ""
+        guard !busy else { return }
+        busyAction = .order; message = ""
         Task {
             do {
                 let url = try await access.createPayOrder(email: email, days: selectedPlan?.days)
                 openURL(url)
                 message = "已打开支付页，付款后回到这里会自动开通"
-                for _ in 0..<60 {
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    if await access.pollPayStatus() { message = ""; break }
-                }
-            } catch { message = error.localizedDescription }
-            busy = false
+                busyAction = .none
+                startPolling(times: 60)
+            } catch {
+                message = error.localizedDescription
+                busyAction = .none
+            }
         }
     }
 
     private func paywatch() {
-        busy = true; message = ""
+        guard !busy else { return }
+        busyAction = .order; message = ""
         Task {
             do {
                 payAmountCents = try await access.createPaywatchOrder(email: email, days: selectedPlan?.days)
                 message = "订单已生成，扫码付上面的金额"
-                for _ in 0..<120 {
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    if await access.pollPayStatus() { message = ""; break }
-                }
-            } catch { message = error.localizedDescription }
-            busy = false
+                busyAction = .none
+                startPolling(times: 120)
+            } catch {
+                message = error.localizedDescription
+                busyAction = .none
+            }
         }
     }
 
     private func checkPaid() {
-        busy = true; message = ""
+        guard !busy else { return }
+        busyAction = .check; message = ""
         Task {
             if await access.pollPayStatus() { message = "" }
             else { message = "还没查到付款，刚付完等几秒再点" }
-            busy = false
+            busyAction = .none
         }
     }
 
     private func redeem() {
-        busy = true; message = ""
+        guard !busy else { return }
+        busyAction = .redeem; message = ""
         Task {
             do {
                 try await access.redeemDownload(email: email, code: code)
                 message = ""
             } catch { message = error.localizedDescription }
-            busy = false
+            busyAction = .none
         }
     }
 
     private func download() {
-        busy = true; message = ""
+        guard !busy else { return }
+        busyAction = .download; message = ""
         Task {
             do { downloadedURL = try await access.downloadTrack(track) }
             catch { message = error.localizedDescription }
-            busy = false
+            busyAction = .none
         }
     }
 }
