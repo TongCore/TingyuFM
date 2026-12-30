@@ -404,9 +404,9 @@ private struct DownloadView: View {
                 }
             } else {
                 Text("歌曲下载为付费功能").font(.title3.bold())
-                Text(access.paywatchEnabled || access.payEnabled
-                     ? "《\(track.title)》下载需付费开通。\n填邮箱付款后自动开通，开通码也会发到邮箱。"
-                     : "《\(track.title)》下载需付费开通。\n赞赏后联系站长开通，拿到开通码填在下面。")
+                Text(access.loggedIn
+                     ? "《\(track.title)》下载需付费开通。\n开通绑当前登录邮箱 \(access.email)，付款后自动开通。"
+                     : "《\(track.title)》下载需付费开通。\n请先登录，开通绑登录邮箱。")
                     .font(.subheadline).foregroundStyle(Color.sub)
                     .multilineTextAlignment(.center)
                 TextField("邮箱", text: $email)
@@ -500,7 +500,7 @@ private struct DownloadView: View {
         .presentationDragIndicator(.visible)
         .task {
             if email.isEmpty {
-                email = access.downloadEmail.isEmpty ? access.email : access.downloadEmail
+                email = access.email
             }
             if downloadedURL == nil { downloadedURL = LocalLibrary.localURL(for: track) }
             await access.refreshDownloadStatus()
@@ -1099,7 +1099,7 @@ struct LoginView: View {
     }
 
     private var downloadExpiryText: String {
-        guard access.downloadActive else { return "在歌曲下载页填邮箱，微信赞赏后自动开通" }
+        guard access.downloadActive else { return access.loggedIn ? "当前登录邮箱未开通，微信赞赏后自动开通" : "登录后开通，绑登录邮箱" }
         guard let ts = access.downloadExpiresAt else { return "永久有效" }
         let date = Date(timeIntervalSince1970: ts)
         let formatter = DateFormatter()
@@ -1172,7 +1172,7 @@ struct LoginView: View {
                 Button("退出登录", role: .destructive) { access.logout() }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("退出后听歌需要重新邮箱授权，收藏和下载开通不受影响。")
+                Text("退出后听歌需要重新邮箱授权；下载开通绑登录邮箱，换账号不共用。")
             }
         }
         .preferredColorScheme(.light)

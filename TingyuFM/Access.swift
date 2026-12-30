@@ -17,6 +17,38 @@ import TingyuCore
     @Published var payDays = 365
     private var payOrderId = UserDefaults.standard.string(forKey: "tingyu.payOrderId") ?? ""
     private var payClaim = UserDefaults.standard.string(forKey: "tingyu.payClaim") ?? ""
+    private var payOrderEmail = UserDefaults.standard.string(forKey: "tingyu.payOrderEmail") ?? ""
+
+    static func normalizedEmail(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+    /// 下载开通绑当前登录邮箱：换账号/退出后，别人的开通不显示、不能用。
+    var downloadBoundToLogin: Bool {
+        loggedIn && !Self.normalizedEmail(email).isEmpty
+            && Self.normalizedEmail(downloadEmail) == Self.normalizedEmail(email)
+    }
+    private func recomputeDownloadActive() {
+        downloadActive = downloadBoundToLogin && !downloadToken.isEmpty
+            && (downloadExpiresAt == nil || downloadExpiresAt! > Date().timeIntervalSince1970)
+    }
+    private func requireBoundEmail(_ input: String) throws -> String {
+        guard loggedIn else {
+            throw NSError(domain: "Tingyu", code: 7,
+                          userInfo: [NSLocalizedDescriptionKey: "请先登录，下载开通绑登录邮箱"])
+        }
+        let value = Self.normalizedEmail(input)
+        guard value == Self.normalizedEmail(email) else {
+            throw NSError(domain: "Tingyu", code: 8,
+                          userInfo: [NSLocalizedDescriptionKey: "下载开通只能绑当前登录邮箱 \(email)"])
+        }
+        return value
+    }
+    private func clearPayOrder() {
+        payOrderId = ""; payClaim = ""; payOrderEmail = ""
+        UserDefaults.standard.removeObject(forKey: "tingyu.payOrderId")
+        UserDefaults.standard.removeObject(forKey: "tingyu.payClaim")
+        UserDefaults.standard.removeObject(forKey: "tingyu.payOrderEmail")
+    }
 
     @Published var downloadExpiresAt: Double? = {
         let value = UserDefaults.standard.double(forKey: "tingyu.downloadExpiresAt")
@@ -36,8 +68,7 @@ import TingyuCore
 
     init() {
         loggedIn = !token.isEmpty && expiresAt > Date().timeIntervalSince1970 * 1000
-        downloadActive = !downloadToken.isEmpty
-            && (downloadExpiresAt == nil || downloadExpiresAt! > Date().timeIntervalSince1970)
+        recomputeDownloadActive()
     }
 
     private func call(_ action: String, _ body: [String: String] = [:], base: String? = nil) async throws -> [String: Any] {
@@ -57,6 +88,7 @@ import TingyuCore
     }
 
     func sendCode() async {
+        email = Self.normalizedEmail(email)
         message = "发送中…"
         do {
             if let tier = try? await call("tier", ["email": email], base: paid), let value = tier["tier"] as? String {
@@ -77,13 +109,22 @@ import TingyuCore
             UserDefaults.standard.set(token, forKey: "tingyu.token")
             UserDefaults.standard.set(expiresAt, forKey: "tingyu.expiresAt")
             loggedIn = !token.isEmpty
+            email = Self.normalizedEmail(email)
+            UserDefaults.standard.set(email, forKey: "tingyu.email")
+            // 待付订单是别人的邮箱下的，换账号后清掉，别把开通领到这台机上。
+            if !payOrderEmail.isEmpty,
+               Self.normalizedEmail(payOrderEmail) != email { clearPayOrder() }
+            recomputeDownloadActive()
             message = loggedIn ? "登录成功" : "登录失败"
         } catch { message = error.localizedDescription }
     }
 
     func logout() {
         token = ""; expiresAt = 0; loggedIn = false
+        // 开通记录留给原账号，下次同邮箱登录恢复；退出/换账号期间不显示不能用。
+        downloadActive = false
         UserDefaults.standard.removeObject(forKey: "tingyu.token")
+        UserDefaults.standard.removeObject(forKey: "tingyu.expiresAt")
     }
 
     func audioURL(for track: Track) async throws -> URL {
@@ -105,11 +146,12 @@ import TingyuCore
 
     /// 输入邮箱+开通码开通下载，成功后令牌存本地。
     func redeemDownload(email: String, code: String) async throws {
+        let boundEmail = try requireBoundEmail(email)
         var request = URLRequest(url: URL(string: downloadBase + "/redeem")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(
-            withJSONObject: ["email": email.trimmingCharacters(in: .whitespaces).lowercased(),
+            withJSONObject: ["email": boundEmail,
                              "code": code.trimmingCharacters(in: .whitespaces)])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
@@ -118,9 +160,9 @@ import TingyuCore
             throw downloadError(data, "开通失败，检查邮箱和开通码")
         }
         downloadToken = newToken
-        downloadEmail = json["email"] as? String ?? email
+        downloadEmail = Self.normalizedEmail(json["email"] as? String ?? boundEmail)
         downloadExpiresAt = json["expiresAt"] as? Double
-        downloadActive = true
+        recomputeDownloadActive()
         UserDefaults.standard.set(downloadToken, forKey: "tingyu.downloadToken")
         UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
         UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
@@ -128,7 +170,7 @@ import TingyuCore
 
     /// 向服务器确认下载还开着（停用/过期后本地立刻失效）。
     func refreshDownloadStatus() async {
-        guard !downloadToken.isEmpty else { downloadActive = false; return }
+        guard downloadBoundToLogin, !downloadToken.isEmpty else { downloadActive = false; return }
         var request = URLRequest(url: URL(string: downloadBase + "/status")!)
         request.setValue("Bearer " + downloadToken, forHTTPHeaderField: "Authorization")
         guard let (data, response) = try? await URLSession.shared.data(for: request),
@@ -138,9 +180,12 @@ import TingyuCore
             downloadActive = false
             return
         }
-        downloadActive = true
-        downloadEmail = json["email"] as? String ?? downloadEmail
+        let serverEmail = Self.normalizedEmail(json["email"] as? String ?? downloadEmail)
+        guard serverEmail == Self.normalizedEmail(email) else { downloadActive = false; return }
+        downloadEmail = serverEmail
         downloadExpiresAt = json["expiresAt"] as? Double
+        recomputeDownloadActive()
+        UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
         UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
     }
 
@@ -161,11 +206,12 @@ import TingyuCore
 
     /// 下单，返回虎皮椒支付链接（微信/支付宝）。订单与 claim 存本地，付完轮询开通。
     func createPayOrder(email: String) async throws -> URL {
+        let boundEmail = try requireBoundEmail(email)
         var request = URLRequest(url: URL(string: downloadBase + "/pay/create")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(
-            withJSONObject: ["email": email.trimmingCharacters(in: .whitespaces).lowercased()])
+            withJSONObject: ["email": boundEmail])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -174,9 +220,10 @@ import TingyuCore
               let payURL = URL(string: json["payUrl"] as? String ?? "") else {
             throw downloadError(data, "支付下单失败，稍后再试")
         }
-        payOrderId = orderId; payClaim = claim
+        payOrderId = orderId; payClaim = claim; payOrderEmail = boundEmail
         UserDefaults.standard.set(orderId, forKey: "tingyu.payOrderId")
         UserDefaults.standard.set(claim, forKey: "tingyu.payClaim")
+        UserDefaults.standard.set(boundEmail, forKey: "tingyu.payOrderEmail")
         return payURL
     }
 
@@ -184,11 +231,12 @@ import TingyuCore
     /// 金额，服务器监听到账后自动开通并把开通码发到邮箱。
     /// 返回实际要付的金额（分）。订单与 claim 存本地，付完轮询开通。
     func createPaywatchOrder(email: String) async throws -> Int {
+        let boundEmail = try requireBoundEmail(email)
         var request = URLRequest(url: URL(string: downloadBase + "/paywatch/create")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(
-            withJSONObject: ["email": email.trimmingCharacters(in: .whitespaces).lowercased()])
+            withJSONObject: ["email": boundEmail])
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -197,16 +245,21 @@ import TingyuCore
               let amountCents = json["amountCents"] as? Int else {
             throw downloadError(data, "下单失败，稍后再试")
         }
-        payOrderId = orderId; payClaim = claim
+        payOrderId = orderId; payClaim = claim; payOrderEmail = boundEmail
         UserDefaults.standard.set(orderId, forKey: "tingyu.payOrderId")
         UserDefaults.standard.set(claim, forKey: "tingyu.payClaim")
+        UserDefaults.standard.set(boundEmail, forKey: "tingyu.payOrderEmail")
         return amountCents
     }
 
     /// 轮询订单：回调开通后拿到下载令牌。返回 true 表示已开通。
     @discardableResult
     func pollPayStatus() async -> Bool {
-        guard !payOrderId.isEmpty, !payClaim.isEmpty else { return false }
+        guard loggedIn, !payOrderId.isEmpty, !payClaim.isEmpty else { return false }
+        if !payOrderEmail.isEmpty,
+           Self.normalizedEmail(payOrderEmail) != Self.normalizedEmail(email) {
+            clearPayOrder(); return false
+        }
         var request = URLRequest(url: URL(string: downloadBase + "/pay/status")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -217,10 +270,13 @@ import TingyuCore
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               json["paid"] as? Bool == true,
               let newToken = json["token"] as? String else { return false }
+        let serverEmail = Self.normalizedEmail(json["email"] as? String ?? payOrderEmail)
+        guard serverEmail == Self.normalizedEmail(email) else { clearPayOrder(); return false }
         downloadToken = newToken
-        downloadEmail = json["email"] as? String ?? downloadEmail
+        downloadEmail = serverEmail
         downloadExpiresAt = json["expiresAt"] as? Double
-        downloadActive = true
+        recomputeDownloadActive()
+        clearPayOrder()
         UserDefaults.standard.set(downloadToken, forKey: "tingyu.downloadToken")
         UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
         UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
@@ -229,7 +285,7 @@ import TingyuCore
 
     /// 下载服务器原文件到 App 的 Documents/Downloads，返回本地文件地址。
     func downloadTrack(_ track: Track) async throws -> URL {
-        guard downloadActive, !downloadToken.isEmpty else {
+        guard downloadBoundToLogin, downloadActive, !downloadToken.isEmpty else {
             throw NSError(domain: "Tingyu", code: 6,
                           userInfo: [NSLocalizedDescriptionKey: "下载未开通"])
         }
