@@ -6,11 +6,13 @@ import TingyuCore
     @Published var email = UserDefaults.standard.string(forKey: "tingyu.email") ?? ""
     @Published var loggedIn = false
     @Published var message = ""
-    /// 下载开通：虎皮椒支付回调自动开通；赞赏+开通码兜底。
+    /// 下载开通：微信赞赏（小号收款监听）自动开通；开通码兜底。
     @Published var downloadEmail = UserDefaults.standard.string(forKey: "tingyu.downloadEmail") ?? ""
     @Published var downloadActive = false
-    /// 虎皮椒支付配置（服务器下发，不含任何密钥）
+    /// 支付配置（服务器下发，不含任何密钥）
     @Published var payEnabled = false
+    /// 微信赞赏自动开通（小号收款监听）是否可用
+    @Published var paywatchEnabled = false
     @Published var payPriceCents = 0
     @Published var payDays = 365
     private var payOrderId = UserDefaults.standard.string(forKey: "tingyu.payOrderId") ?? ""
@@ -152,6 +154,7 @@ import TingyuCore
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
         else { return }
         payEnabled = json["enabled"] as? Bool ?? false
+        paywatchEnabled = json["paywatchEnabled"] as? Bool ?? false
         payPriceCents = json["priceCents"] as? Int ?? 0
         payDays = json["days"] as? Int ?? 365
     }
@@ -175,6 +178,29 @@ import TingyuCore
         UserDefaults.standard.set(orderId, forKey: "tingyu.payOrderId")
         UserDefaults.standard.set(claim, forKey: "tingyu.payClaim")
         return payURL
+    }
+
+    /// 微信赞赏下单：服务器生成唯一金额（定价+尾数），扫小号赞赏码付这个
+    /// 金额，服务器监听到账后自动开通并把开通码发到邮箱。
+    /// 返回实际要付的金额（分）。订单与 claim 存本地，付完轮询开通。
+    func createPaywatchOrder(email: String) async throws -> Int {
+        var request = URLRequest(url: URL(string: downloadBase + "/paywatch/create")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: ["email": email.trimmingCharacters(in: .whitespaces).lowercased()])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let orderId = json["orderId"] as? String,
+              let claim = json["claim"] as? String,
+              let amountCents = json["amountCents"] as? Int else {
+            throw downloadError(data, "下单失败，稍后再试")
+        }
+        payOrderId = orderId; payClaim = claim
+        UserDefaults.standard.set(orderId, forKey: "tingyu.payOrderId")
+        UserDefaults.standard.set(claim, forKey: "tingyu.payClaim")
+        return amountCents
     }
 
     /// 轮询订单：回调开通后拿到下载令牌。返回 true 表示已开通。

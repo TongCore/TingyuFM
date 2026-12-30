@@ -352,7 +352,8 @@ private struct PillView: View {
     }
 }
 
-/// 歌曲下载：填邮箱走虎皮椒支付，回调自动开通；赞赏+开通码兜底。
+/// 歌曲下载：填邮箱下单，扫小号微信赞赏码付唯一金额，服务器监听
+/// 到账后自动开通并把开通码发到邮箱；开通码输入兜底。
 /// 已开通直接下载服务器原文件到 App 内，可再分享保存到「文件」。
 private struct DownloadView: View {
     let track: Track
@@ -364,6 +365,8 @@ private struct DownloadView: View {
     @State private var busy = false
     @State private var message = ""
     @State private var downloadedURL: URL?
+    /// 赞赏订单实际要付的金额（分），下单后显示赞赏码
+    @State private var payAmountCents: Int?
     private let donateURL = URL(string: "https://xn--1lqq7iexp1vp.com/donate/")!
 
     private var expiryText: String {
@@ -401,8 +404,8 @@ private struct DownloadView: View {
                 }
             } else {
                 Text("歌曲下载为付费功能").font(.title3.bold())
-                Text(access.payEnabled
-                     ? "《\(track.title)》下载需付费开通。\n填邮箱付款后自动开通，无需联系站长。"
+                Text(access.paywatchEnabled || access.payEnabled
+                     ? "《\(track.title)》下载需付费开通。\n填邮箱付款后自动开通，开通码也会发到邮箱。"
                      : "《\(track.title)》下载需付费开通。\n赞赏后联系站长开通，拿到开通码填在下面。")
                     .font(.subheadline).foregroundStyle(Color.sub)
                     .multilineTextAlignment(.center)
@@ -415,6 +418,51 @@ private struct DownloadView: View {
                     .textInputAutocapitalization(.characters).autocorrectionDisabled()
                     .padding(.horizontal, 14).frame(height: 48)
                     .background(Color.white, in: .rect(cornerRadius: 12))
+                if access.paywatchEnabled {
+                    if let payAmountCents {
+                        if let qr = PayQRCode.image {
+                            Image(uiImage: qr)
+                                .resizable().scaledToFit()
+                                .frame(width: 230)
+                                .background(Color.white, in: .rect(cornerRadius: 16))
+                                .accessibilityLabel("微信赞赏码")
+                        }
+                        Text("请付 ¥\(String(format: "%.2f", Double(payAmountCents) / 100))")
+                            .font(.title2.bold()).foregroundStyle(Color.brand)
+                        Text("金额尾数用来区分订单，必须付这个数，付错无法自动开通。\n保存图片到微信扫一扫付款，30 分钟内有效。\n到账后自动开通，开通码发到你的邮箱。")
+                            .font(.caption).foregroundStyle(Color.sub)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 12) {
+                            if let qr = PayQRCode.image {
+                                ShareLink(item: Image(uiImage: qr),
+                                          preview: SharePreview("微信赞赏码", image: Image(uiImage: qr))) {
+                                    Label("保存赞赏码", systemImage: "square.and.arrow.down")
+                                        .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity).frame(height: 46)
+                                        .background(Color.brand, in: .capsule)
+                                }
+                            }
+                            Button { openURL(URL(string: "weixin://")!) } label: {
+                                Label("打开微信", systemImage: "message.fill")
+                                    .font(.subheadline.weight(.semibold)).foregroundStyle(Color.brand)
+                                    .frame(maxWidth: .infinity).frame(height: 46)
+                                    .background(Color.white, in: .capsule)
+                            }
+                        }
+                        Button { checkPaid() } label: {
+                            Text("已付款，检查开通").font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.brand)
+                        }.disabled(busy)
+                    } else {
+                        Button { paywatch() } label: {
+                            Label(busy ? "下单中…" : "微信赞赏 ¥\(String(format: "%.2f", Double(access.payPriceCents) / 100)) 开通\(access.payDays == 0 ? "永久" : " \(access.payDays) 天")",
+                                  systemImage: "heart.fill")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
+                                .frame(maxWidth: .infinity).frame(height: 50)
+                                .background(Color.brand, in: .capsule)
+                        }.disabled(busy || email.isEmpty)
+                    }
+                }
                 if access.payEnabled {
                     Button { pay() } label: {
                         Label(busy ? "处理中…" : "微信 / 支付宝支付 ¥\(String(format: "%.2f", Double(access.payPriceCents) / 100)) 开通\(access.payDays == 0 ? "永久" : " \(access.payDays) 天")",
@@ -448,7 +496,7 @@ private struct DownloadView: View {
         }
         .foregroundStyle(Color.ink)
         .padding(24)
-        .presentationDetents([.height(640)])
+        .presentationDetents(payAmountCents == nil ? [.height(640)] : [.large])
         .presentationDragIndicator(.visible)
         .task {
             if email.isEmpty {
@@ -469,6 +517,21 @@ private struct DownloadView: View {
                 openURL(url)
                 message = "已打开支付页，付款后回到这里会自动开通"
                 for _ in 0..<60 {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    if await access.pollPayStatus() { message = ""; break }
+                }
+            } catch { message = error.localizedDescription }
+            busy = false
+        }
+    }
+
+    private func paywatch() {
+        busy = true; message = ""
+        Task {
+            do {
+                payAmountCents = try await access.createPaywatchOrder(email: email)
+                message = "订单已生成，扫码付上面的金额"
+                for _ in 0..<120 {
                     try? await Task.sleep(nanoseconds: 5_000_000_000)
                     if await access.pollPayStatus() { message = ""; break }
                 }
@@ -1036,7 +1099,7 @@ struct LoginView: View {
     }
 
     private var downloadExpiryText: String {
-        guard access.downloadActive else { return "赞赏后联系站长开通，拿到开通码在下载时填入" }
+        guard access.downloadActive else { return "在歌曲下载页填邮箱，微信赞赏后自动开通" }
         guard let ts = access.downloadExpiresAt else { return "永久有效" }
         let date = Date(timeIntervalSince1970: ts)
         let formatter = DateFormatter()
