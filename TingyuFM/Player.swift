@@ -15,7 +15,14 @@ import UIKit
     /// 当前这首是不是放的本地已下载文件（离线播放）。
     @Published var isLocal = false
     var current: Track? { queue.indices.contains(index) ? queue[index] : nil }
-    private var av = AVPlayer()
+    private let av = AVPlayer()
+    // 让媒体信息、遥控命令和实际出声的 AVPlayer 共用同一个会话。
+    private lazy var session: MPNowPlayingSession = {
+        let session = MPNowPlayingSession(players: [av])
+        session.automaticallyPublishesNowPlayingInfo = false
+        return session
+    }()
+    private var activationPending = false
     private var timer: Timer?
     private let access: Access
     /// 已写入锁屏 / 灵动岛的封面属于哪首歌，切歌后旧封面异步回来不能覆盖新歌。
@@ -27,39 +34,57 @@ import UIKit
     /// 不挡一下歌词高亮和自动滚动会先跳回去再跳回来。
     private var seekTarget: (time: Double, at: Date)?
 
-    /// 每次开始播放前重新激活音频会话。之前只在 App 启动时激活一次，
-    /// 中间被别的 App 抢走后，系统仍把灵动岛 / 锁屏认成那个 App，
-    /// 点岛就跳错 App；播放前重新激活 + 先写播放信息，岛才认荔枝音乐。
-    private func activateAudioSession() {
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
-        try? AVAudioSession.sharedInstance().setActive(true)
+    private func activateAudioSession() -> Bool {
+        do {
+            let audio = AVAudioSession.sharedInstance()
+            try audio.setCategory(.playback, mode: .default, options: [])
+            try audio.setActive(true)
+            return true
+        } catch {
+            av.pause()
+            playing = false
+            self.error = "无法激活音频会话：\(error.localizedDescription)"
+            refreshNowPlaying()
+            return false
+        }
     }
 
-    /// 认领系统 Now Playing 归属。单播放器 App 走经典手动发布：
-    /// 默认 NowPlayingInfoCenter + 共享 RemoteCommandCenter。
-    /// 1.4.6 用 MPNowPlayingSession 自动发布又手动写它的 infoCenter，
-    /// 两套发布打架、becomeActiveIfPossible 还静默失败（回调结果没看），
-    /// 系统始终没把本 App 提升为 Now Playing App，点岛跳到别的 App。
-    private func claimNowPlaying() {
-        activateAudioSession()
-        UIApplication.shared.beginReceivingRemoteControlEvents()
+    private func claimNowPlaying(retry: Bool = true) {
+        guard playing, av.currentItem != nil, !activationPending else { return }
         refreshNowPlaying()
+        guard !session.isActive else { return }
+        activationPending = true
+        session.becomeActiveIfPossible { [weak self] success in
+            Task { @MainActor in
+                guard let self else { return }
+                self.activationPending = false
+                guard self.playing else { return }
+                if success {
+                    self.refreshNowPlaying()
+                } else if retry, self.av.timeControlStatus == .playing {
+                    // 缓冲结束可能早于激活回调。仅在仍播放时补试一次。
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard self.av.timeControlStatus == .playing else { return }
+                    self.claimNowPlaying(retry: false)
+                } else if !success {
+                    NSLog("荔枝音乐：系统未激活 Now Playing 会话")
+                }
+            }
+        }
     }
 
     private func startPlayback(_ track: Track, url: URL) {
-        activateAudioSession()
+        guard activateAudioSession() else { return }
         let item = AVPlayerItem(url: url)
         av.replaceCurrentItem(with: item)
         playing = true
-        // 先把播放信息写给系统再出声，灵动岛从第一刻就归本 App。
         updateNowPlaying(track)
         av.play()
         claimNowPlaying()
-        refreshNowPlaying()
     }
 
     private func resumePlayback() {
-        activateAudioSession()
+        guard av.currentItem != nil, activateAudioSession() else { return }
         playing = true
         refreshNowPlaying()
         av.play()
@@ -68,8 +93,6 @@ import UIKit
 
     init(access: Access) {
         self.access = access
-        // 只定类别、不在启动时激活：没播歌就抢音频会话，会把灵动岛认错。
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             Task { @MainActor in
@@ -101,9 +124,8 @@ import UIKit
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.playing, self.current != nil else { return }
+                guard let self, self.playing, self.av.timeControlStatus == .playing else { return }
                 self.claimNowPlaying()
-                self.refreshNowPlaying()
             }
         }
         NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] _ in
@@ -113,17 +135,15 @@ import UIKit
                 else { self.next() }
             }
         }
-        UIApplication.shared.beginReceivingRemoteControlEvents()
-        // 真正出声（缓冲完）那一刻再认领一次：写信息时还没出声，
-        // 系统可能不转移归属，这正是点岛跳到别的 App 的原因。
+        // 缓冲结束后再次检查系统是否已激活会话。
         statusObservation = av.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             guard player.timeControlStatus == .playing else { return }
             Task { @MainActor in
-                guard let self, self.playing, self.current != nil else { return }
+                guard let self, self.playing, self.av.timeControlStatus == .playing else { return }
                 self.claimNowPlaying()
             }
         }
-        let center = MPRemoteCommandCenter.shared()
+        let center = session.remoteCommandCenter
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.resumePlayback() }
@@ -271,7 +291,7 @@ import UIKit
             MPMediaItemPropertyPersistentID: NSNumber(value: Self.persistentID(for: track)),
         ]
         if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        session.nowPlayingInfoCenter.nowPlayingInfo = info
         // iOS 不看 playbackState（那是 macOS 的），播放状态靠上面的 PlaybackRate。
 
         guard let url = track.coverURL else { return }
@@ -285,9 +305,9 @@ import UIKit
             await MainActor.run {
                 guard let self, self.current?.id == track.id else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                var current = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+                var current = self.session.nowPlayingInfoCenter.nowPlayingInfo ?? [:]
                 current[MPMediaItemPropertyArtwork] = artwork
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = current
+                self.session.nowPlayingInfoCenter.nowPlayingInfo = current
                 self.artworkTrackID = track.id
             }
         }
@@ -296,7 +316,7 @@ import UIKit
     /// 播放 / 暂停 / 拖进度 / 时长就绪时只更新进度与速率，保留已写入的封面。
     private func refreshNowPlaying() {
         guard let track = current else { return }
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        var info = session.nowPlayingInfoCenter.nowPlayingInfo ?? [:]
         // 信息还属于上一首（或还没写过）就整份重写，顺带补封面。
         if info[MPMediaItemPropertyTitle] as? String != track.title
             || info[MPMediaItemPropertyAlbumTitle] as? String != track.album {
@@ -306,7 +326,7 @@ import UIKit
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = time
         info[MPNowPlayingInfoPropertyPlaybackRate] = playing ? 1.0 : 0.0
         if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        session.nowPlayingInfoCenter.nowPlayingInfo = info
         // iOS 不看 playbackState（那是 macOS 的），播放状态靠上面的 PlaybackRate。
         // 封面还没补上（刚切歌就暂停等情况）时再补一次。
         if artworkTrackID != track.id, artworkLoadingTrackID != track.id,
