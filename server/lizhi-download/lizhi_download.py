@@ -692,7 +692,7 @@ class Handler(BaseHTTPRequestHandler):
                              "priceCents": plan["priceCents"], "days": plan["days"]})
 
     def handle_paywatch_create(self, body):
-        """微信收款监听下单：生成唯一金额订单，买家扫小号收款码付这个金额，
+        """微信收款监听下单：固定价订单（不加尾数），买家扫小号赞赏码付定价、备注填邮箱，
         pay-watch 识别到账后回调 grant 自动开通发码。定价复用后台价格/天数设置。"""
         conn = db()
         cfg = pay_config(conn)
@@ -730,6 +730,7 @@ class Handler(BaseHTTPRequestHandler):
                              "claim": order["claim"],
                              "amountCents": int(order["amountCents"]),
                              "amount": order.get("amount"),
+                             "remarkEmail": email,
                              "expiresAt": order.get("expiresAt"),
                              "days": plan["days"]})
 

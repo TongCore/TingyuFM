@@ -294,7 +294,7 @@ enum SecureStore {
         return payURL
     }
 
-    /// 微信赞赏下单：服务器生成唯一金额（定价+尾数），扫小号赞赏码付这个
+    /// 微信赞赏下单：服务器固定价下单（不加尾数），扫小号赞赏码付定价、备注填邮箱
     /// 金额，服务器监听到账后自动开通并把开通码发到邮箱。
     /// 返回实际要付的金额（分）。订单与 claim 存本地，付完轮询开通。
     func createPaywatchOrder(email: String, days: Int? = nil) async throws -> Int {

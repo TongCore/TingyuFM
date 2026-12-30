@@ -481,7 +481,7 @@ struct PayPlan: Identifiable, Equatable {
     var priceText: String { "¥" + String(format: "%.2f", Double(priceCents) / 100) }
 }
 
-/// 歌曲下载：填邮箱下单，扫小号微信赞赏码付唯一金额，服务器监听
+/// 歌曲下载：填邮箱下单，扫小号微信赞赏码付固定价、备注填邮箱，服务器监听
 /// 到账后自动开通并把开通码发到邮箱；开通码输入兜底。
 /// 已开通直接下载服务器原文件到 App 内，可再分享保存到「文件」。
 private struct DownloadView: View {
@@ -582,7 +582,7 @@ private struct DownloadView: View {
                         }
                         Text("请付 ¥\(String(format: "%.2f", Double(payAmountCents) / 100))")
                             .font(.title2.bold()).foregroundStyle(Color.brand)
-                        Text("金额尾数用来区分订单，必须付这个数，付错无法自动开通。\n保存图片到微信扫一扫付款，30 分钟内有效。\n到账后自动开通，开通码发到你的邮箱。")
+                        Text("付款备注/留言必须填你的邮箱：\(email)\n不填或填错无法自动开通。保存图片到微信扫一扫付款，30 分钟内有效。到账后自动开通，开通码发到你的邮箱。")
                             .font(.caption).foregroundStyle(Color.sub)
                             .multilineTextAlignment(.center)
                         HStack(spacing: 12) {
@@ -601,6 +601,10 @@ private struct DownloadView: View {
                                     .frame(maxWidth: .infinity).frame(height: 46)
                                     .background(Color.white, in: .capsule)
                             }
+                        }
+                        Button { UIPasteboard.general.string = email; message = "邮箱已复制，付款备注粘贴它" } label: {
+                            Label("复制邮箱（填付款备注）", systemImage: "doc.on.doc")
+                                .font(.subheadline.weight(.semibold)).foregroundStyle(Color.brand)
                         }
                         Button { checkPaid() } label: {
                             Text("已付款，检查开通").font(.subheadline.weight(.semibold))
