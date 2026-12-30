@@ -1,5 +1,59 @@
 import Foundation
+import Security
 import TingyuCore
+
+/// 令牌类秘密（登录令牌、下载令牌、订单 claim）存钥匙串，不进 UserDefaults 明文。
+/// 旧版本存在 UserDefaults 里的，首次读取时搬进钥匙串并删掉明文。
+enum SecureStore {
+    private static let service = "com.luotong.tingyufm"
+
+    static func migrated(_ key: String) -> String {
+        if let value = get(key), !value.isEmpty { return value }
+        let legacy = UserDefaults.standard.string(forKey: key) ?? ""
+        if !legacy.isEmpty {
+            set(legacy, forKey: key)
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        return legacy
+    }
+
+    static func get(_ key: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func set(_ value: String, forKey key: String) {
+        remove(key)
+        guard !value.isEmpty else { return }
+        let attrs: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: Data(value.utf8),
+        ]
+        SecItemAdd(attrs as CFDictionary, nil)
+    }
+
+    static func remove(_ key: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: key,
+        ]
+        SecItemDelete(query as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: key)
+    }
+}
 
 // 邮箱授权：与音乐站同一接口。名单内走自有服务器，其余走免费通道。
 @MainActor final class Access: ObservableObject {
@@ -16,7 +70,7 @@ import TingyuCore
     @Published var payPriceCents = 0
     @Published var payDays = 365
     private var payOrderId = UserDefaults.standard.string(forKey: "tingyu.payOrderId") ?? ""
-    private var payClaim = UserDefaults.standard.string(forKey: "tingyu.payClaim") ?? ""
+    private var payClaim = SecureStore.migrated("tingyu.payClaim")
     private var payOrderEmail = UserDefaults.standard.string(forKey: "tingyu.payOrderEmail") ?? ""
 
     static func normalizedEmail(_ value: String) -> String {
@@ -46,7 +100,7 @@ import TingyuCore
     private func clearPayOrder() {
         payOrderId = ""; payClaim = ""; payOrderEmail = ""
         UserDefaults.standard.removeObject(forKey: "tingyu.payOrderId")
-        UserDefaults.standard.removeObject(forKey: "tingyu.payClaim")
+        SecureStore.remove("tingyu.payClaim")
         UserDefaults.standard.removeObject(forKey: "tingyu.payOrderEmail")
     }
 
@@ -54,9 +108,9 @@ import TingyuCore
         let value = UserDefaults.standard.double(forKey: "tingyu.downloadExpiresAt")
         return value > 0 ? value : nil
     }()
-    private var downloadToken = UserDefaults.standard.string(forKey: "tingyu.downloadToken") ?? ""
+    private var downloadToken = SecureStore.migrated("tingyu.downloadToken")
     private let downloadBase = "https://music.xn--1lqq7iexp1vp.com/download-api"
-    private var token = UserDefaults.standard.string(forKey: "tingyu.token") ?? ""
+    private var token = SecureStore.migrated("tingyu.token")
     private var expiresAt = UserDefaults.standard.double(forKey: "tingyu.expiresAt")
     private var channel = UserDefaults.standard.string(forKey: "tingyu.channel") ?? "paid"
     private var challenge = ""
@@ -106,9 +160,9 @@ import TingyuCore
             let result = try await call("verify", ["challenge": challenge, "code": code])
             token = result["token"] as? String ?? ""
             expiresAt = result["expiresAt"] as? Double ?? 0
-            UserDefaults.standard.set(token, forKey: "tingyu.token")
+            SecureStore.set(token, forKey: "tingyu.token")
             UserDefaults.standard.set(expiresAt, forKey: "tingyu.expiresAt")
-            loggedIn = !token.isEmpty
+            loggedIn = !token.isEmpty && expiresAt > Date().timeIntervalSince1970 * 1000
             email = Self.normalizedEmail(email)
             UserDefaults.standard.set(email, forKey: "tingyu.email")
             // 待付订单是别人的邮箱下的，换账号后清掉，别把开通领到这台机上。
@@ -123,7 +177,7 @@ import TingyuCore
         token = ""; expiresAt = 0; loggedIn = false
         // 开通记录留给原账号，下次同邮箱登录恢复；退出/换账号期间不显示不能用。
         downloadActive = false
-        UserDefaults.standard.removeObject(forKey: "tingyu.token")
+        SecureStore.remove("tingyu.token")
         UserDefaults.standard.removeObject(forKey: "tingyu.expiresAt")
     }
 
@@ -132,11 +186,12 @@ import TingyuCore
         let result = try await call("source", ["id": track.id])
         guard let path = result["path"] as? String else { throw NSError(domain: "Tingyu", code: 3, userInfo: [NSLocalizedDescriptionKey: "取不到歌曲链接"]) }
         let suffix = path.hasPrefix("/api/server-access") ? String(path.dropFirst("/api/server-access".count)) : path
-        guard let url = URL(string: base + suffix) else { throw NSError(domain: "Tingyu", code: 4) }
+        guard let url = URL(string: base + suffix), url.scheme == "https",
+              url.host == URL(string: base)?.host else { throw NSError(domain: "Tingyu", code: 4) }
         return url
     }
 
-    // MARK: - 下载开通（后台：music 站 /download-admin，独立端口 3022）
+    // MARK: - 下载开通
 
     private func downloadError(_ data: Data, _ fallback: String) -> NSError {
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
@@ -163,7 +218,7 @@ import TingyuCore
         downloadEmail = Self.normalizedEmail(json["email"] as? String ?? boundEmail)
         downloadExpiresAt = json["expiresAt"] as? Double
         recomputeDownloadActive()
-        UserDefaults.standard.set(downloadToken, forKey: "tingyu.downloadToken")
+        SecureStore.set(downloadToken, forKey: "tingyu.downloadToken")
         UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
         UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
     }
@@ -217,12 +272,13 @@ import TingyuCore
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let orderId = json["orderId"] as? String,
               let claim = json["claim"] as? String,
-              let payURL = URL(string: json["payUrl"] as? String ?? "") else {
+              let payURL = URL(string: json["payUrl"] as? String ?? ""),
+              payURL.scheme == "https" else {
             throw downloadError(data, "支付下单失败，稍后再试")
         }
         payOrderId = orderId; payClaim = claim; payOrderEmail = boundEmail
         UserDefaults.standard.set(orderId, forKey: "tingyu.payOrderId")
-        UserDefaults.standard.set(claim, forKey: "tingyu.payClaim")
+        SecureStore.set(claim, forKey: "tingyu.payClaim")
         UserDefaults.standard.set(boundEmail, forKey: "tingyu.payOrderEmail")
         return payURL
     }
@@ -247,7 +303,7 @@ import TingyuCore
         }
         payOrderId = orderId; payClaim = claim; payOrderEmail = boundEmail
         UserDefaults.standard.set(orderId, forKey: "tingyu.payOrderId")
-        UserDefaults.standard.set(claim, forKey: "tingyu.payClaim")
+        SecureStore.set(claim, forKey: "tingyu.payClaim")
         UserDefaults.standard.set(boundEmail, forKey: "tingyu.payOrderEmail")
         return amountCents
     }
@@ -277,7 +333,7 @@ import TingyuCore
         downloadExpiresAt = json["expiresAt"] as? Double
         recomputeDownloadActive()
         clearPayOrder()
-        UserDefaults.standard.set(downloadToken, forKey: "tingyu.downloadToken")
+        SecureStore.set(downloadToken, forKey: "tingyu.downloadToken")
         UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
         UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
         return true
@@ -303,9 +359,12 @@ import TingyuCore
             throw downloadError(data, "下载失败，下载可能已过期或停用")
         }
         let decodedFile = track.file.removingPercentEncoding ?? track.file
-        let ext = (decodedFile as NSString).pathExtension
-        let safeTitle = track.title.components(separatedBy: CharacterSet(charactersIn: "/:\\"))
+        let rawExt = (decodedFile as NSString).pathExtension
+        let ext = rawExt.allSatisfy { $0.isLetter || $0.isNumber } ? rawExt : ""
+        var safeTitle = track.title.components(separatedBy: CharacterSet(charactersIn: "/:\\"))
             .joined(separator: "-")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        if safeTitle.isEmpty { safeTitle = "track-\(track.trackNumber)" }
         let folder = LocalLibrary.folder
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var fileName = ext.isEmpty ? safeTitle : safeTitle + "." + ext
@@ -317,6 +376,11 @@ import TingyuCore
                                    : "\(safeTitle) - \(safeAlbum).\(ext)"
         }
         let destination = folder.appendingPathComponent(fileName)
+        // 落点必须在下载目录内，防异常标题把删除/移动指向目录外。
+        guard destination.deletingLastPathComponent().path == folder.path else {
+            throw NSError(domain: "Tingyu", code: 9,
+                          userInfo: [NSLocalizedDescriptionKey: "下载文件名不合法"])
+        }
         try? FileManager.default.removeItem(at: destination)
         try FileManager.default.moveItem(at: tempURL, to: destination)
         // 登记进本地歌曲清单，之后在「本地歌曲」里离线播放。
