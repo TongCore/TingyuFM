@@ -472,6 +472,15 @@ private struct PillView: View {
     }
 }
 
+/// 开通套餐档位：天数 0 = 永久，价格服务器下发（分）。
+struct PayPlan: Identifiable, Equatable {
+    let days: Int
+    let priceCents: Int
+    var id: Int { days }
+    var title: String { days == 0 ? "永久" : "\(days) 天" }
+    var priceText: String { "¥" + String(format: "%.2f", Double(priceCents) / 100) }
+}
+
 /// 歌曲下载：填邮箱下单，扫小号微信赞赏码付唯一金额，服务器监听
 /// 到账后自动开通并把开通码发到邮箱；开通码输入兜底。
 /// 已开通直接下载服务器原文件到 App 内，可再分享保存到「文件」。
@@ -487,6 +496,13 @@ private struct DownloadView: View {
     @State private var downloadedURL: URL?
     /// 赞赏订单实际要付的金额（分），下单后显示赞赏码
     @State private var payAmountCents: Int?
+    /// 选中的开通天数，nil = 还没选（用服务器基准档）
+    @State private var selectedDays: Int?
+    private var selectedPlan: PayPlan? {
+        access.payPlans.first { $0.days == selectedDays }
+            ?? access.payPlans.first { $0.days == access.payDays }
+            ?? access.payPlans.first
+    }
     private let donateURL = URL(string: "https://xn--1lqq7iexp1vp.com/donate/")!
 
     private var expiryText: String {
@@ -538,6 +554,23 @@ private struct DownloadView: View {
                     .textInputAutocapitalization(.characters).autocorrectionDisabled()
                     .padding(.horizontal, 14).frame(height: 48)
                     .background(Color.white, in: .rect(cornerRadius: 12))
+                if payAmountCents == nil, access.payPlans.count > 1,
+                   access.paywatchEnabled || access.payEnabled {
+                    HStack(spacing: 8) {
+                        ForEach(access.payPlans) { plan in
+                            Button { selectedDays = plan.days } label: {
+                                VStack(spacing: 2) {
+                                    Text(plan.title).font(.subheadline.weight(.semibold))
+                                    Text(plan.priceText).font(.caption)
+                                }
+                                .foregroundStyle(selectedPlan?.days == plan.days ? .white : Color.brand)
+                                .frame(maxWidth: .infinity).frame(height: 52)
+                                .background(selectedPlan?.days == plan.days ? Color.brand : Color.white,
+                                            in: .rect(cornerRadius: 12))
+                            }
+                        }
+                    }
+                }
                 if access.paywatchEnabled {
                     if let payAmountCents {
                         if let qr = PayQRCode.image {
@@ -575,7 +608,7 @@ private struct DownloadView: View {
                         }.disabled(busy)
                     } else {
                         Button { paywatch() } label: {
-                            Label(busy ? "下单中…" : "微信赞赏 ¥\(String(format: "%.2f", Double(access.payPriceCents) / 100)) 开通\(access.payDays == 0 ? "永久" : " \(access.payDays) 天")",
+                            Label(busy ? "下单中…" : "微信赞赏 \(selectedPlan?.priceText ?? "") 开通 \(selectedPlan?.title ?? "")",
                                   systemImage: "heart.fill")
                                 .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                                 .frame(maxWidth: .infinity).frame(height: 50)
@@ -585,7 +618,7 @@ private struct DownloadView: View {
                 }
                 if access.payEnabled {
                     Button { pay() } label: {
-                        Label(busy ? "处理中…" : "微信 / 支付宝支付 ¥\(String(format: "%.2f", Double(access.payPriceCents) / 100)) 开通\(access.payDays == 0 ? "永久" : " \(access.payDays) 天")",
+                        Label(busy ? "处理中…" : "微信 / 支付宝支付 \(selectedPlan?.priceText ?? "") 开通 \(selectedPlan?.title ?? "")",
                               systemImage: "creditcard.fill")
                             .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 50)
@@ -616,7 +649,7 @@ private struct DownloadView: View {
         }
         .foregroundStyle(Color.ink)
         .padding(24)
-        .presentationDetents(payAmountCents == nil ? [.height(640)] : [.large])
+        .presentationDetents(payAmountCents == nil ? [.height(700)] : [.large])
         .presentationDragIndicator(.visible)
         .task {
             if email.isEmpty {
@@ -633,7 +666,7 @@ private struct DownloadView: View {
         busy = true; message = ""
         Task {
             do {
-                let url = try await access.createPayOrder(email: email)
+                let url = try await access.createPayOrder(email: email, days: selectedPlan?.days)
                 openURL(url)
                 message = "已打开支付页，付款后回到这里会自动开通"
                 for _ in 0..<60 {
@@ -649,7 +682,7 @@ private struct DownloadView: View {
         busy = true; message = ""
         Task {
             do {
-                payAmountCents = try await access.createPaywatchOrder(email: email)
+                payAmountCents = try await access.createPaywatchOrder(email: email, days: selectedPlan?.days)
                 message = "订单已生成，扫码付上面的金额"
                 for _ in 0..<120 {
                     try? await Task.sleep(nanoseconds: 5_000_000_000)

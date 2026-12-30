@@ -3,6 +3,9 @@
 
 流程：用户在 App 点下载 -> 填邮箱走虎皮椒支付（微信/支付宝）->
 虎皮椒回调本服务验签 -> 自动按邮箱开通下载 -> App 轮询拿到下载令牌。
+微信收款监听（pay-watch，独立端口 3025）命中唯一金额订单后回调
+/download-api/paywatch/grant（共享密钥鉴权）-> 按邮箱开通并生成新开通码
+-> 邮件发到买家邮箱；邮件失败返回 502，pay-watch 自动重试补发（不重复顺延）。
 赞赏+开通码保留为兜底：站长在本后台按邮箱+期限开通，生成开通码发给用户。
 
 虎皮椒密钥（appid/appsecret）由站长登录本后台录入，只存服务器数据库、
@@ -21,6 +24,9 @@ import json
 import os
 import re
 import secrets
+import smtplib
+import ssl
+from email.message import EmailMessage
 import urllib.request
 import urllib.error
 import sqlite3
@@ -36,6 +42,9 @@ CATALOG_TS = Path(os.environ.get(
     "LIZHI_CATALOG_TS",
     "/www/tingyu-server/src/services/onlineMusic/hearttrace/catalogSnapshot.ts"))
 ADMIN_KEY_SHA256 = os.environ.get("LIZHI_ADMIN_KEY_SHA256", "")
+# pay-watch 收款监听：共享密钥只存服务器 env，与 /etc/pay-watch.env 同值
+PAYWATCH_KEY = os.environ.get("PAY_WATCH_ADMIN_KEY", "")
+PAYWATCH_URL = os.environ.get("PAYWATCH_URL", "http://127.0.0.1:3025").rstrip("/")
 SESSION_TTL = 7 * 24 * 3600
 ALLOWED_DAYS = {0, 30, 90, 365}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -101,10 +110,9 @@ def db() -> sqlite3.Connection:
       window_start INTEGER NOT NULL DEFAULT 0
     );
     """)
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(orders)")]
-    if "claimed_at" not in cols:
-        conn.execute("ALTER TABLE orders ADD COLUMN claimed_at INTEGER")
-        conn.commit()
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}
+    if "email_sent" not in cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN email_sent INTEGER NOT NULL DEFAULT 0")
     return conn
 
 
@@ -167,8 +175,52 @@ def pay_config(conn) -> dict:
         days = 365
     appid = get_setting(conn, "xunhu_appid")
     secret = get_setting(conn, "xunhu_appsecret")
+    plans = plan_prices(conn, price_cents, days)
     return {"appid": appid, "secret": secret, "price_cents": price_cents,
-            "days": days, "enabled": bool(appid and secret and price_cents > 0)}
+            "days": days, "plans": plans,
+            "enabled": bool(appid and secret and plans)}
+
+
+# 开通套餐档位：买家在 App 里选天数，价格只认服务器配置，客户端传的价格一律不理。
+PLAN_DAYS = (30, 90, 365, 0)  # 0 = 永久
+
+
+def plan_prices(conn, price_cents: int, days: int) -> list:
+    """各档价格（分）。后台逐档定价（plan_price_<天数>）优先，填 0 表示该档不上架；
+    没单独定价的档按基准价/基准天数等比例推算，永久按 3 年计。"""
+    base_days = days if days else 365 * 3
+    plans = []
+    for d in PLAN_DAYS:
+        raw = get_setting(conn, f"plan_price_{d}")
+        if raw != "":
+            try:
+                price = int(raw)
+            except ValueError:
+                price = 0
+        elif price_cents > 0:
+            equiv = d if d else 365 * 3
+            price = max(1, round(price_cents * equiv / base_days))
+        else:
+            price = 0
+        if price > 0:
+            plans.append({"days": d, "priceCents": price})
+    return plans
+
+
+def resolve_plan(cfg: dict, body) -> dict | None:
+    """下单选档：body 没带 days 用基准档（旧版 App 兼容）；带了必须是已上架档位。"""
+    days = body.get("days")
+    if days is None:
+        for plan in cfg["plans"]:
+            if plan["days"] == cfg["days"]:
+                return plan
+        return cfg["plans"][0] if cfg["plans"] else None
+    if type(days) is not int or days not in ALLOWED_DAYS:
+        return None
+    for plan in cfg["plans"]:
+        if plan["days"] == days:
+            return plan
+    return None
 
 
 def xunhu_hash(params: dict, secret: str) -> str:
@@ -200,6 +252,81 @@ def grant_for_payment(conn, email: str, days: int, note: str):
     return cur.lastrowid, expires
 
 
+def grant_with_code(conn, email: str, days: int, note: str):
+    """收款自动开通：顺延/新开期限，并生成新开通码（旧码与已登录设备作废，
+    买家用邮件里的新码在 App 兑换）。返回 (开通码原文, 到期时间)。"""
+    row = conn.execute("SELECT * FROM grants WHERE email=?", (email,)).fetchone()
+    if days == 0:
+        expires = None
+    elif row and row["expires_at"] is not None and row["expires_at"] > now() and not row["revoked"]:
+        expires = row["expires_at"] + days * 86400
+    elif row and row["expires_at"] is None and not row["revoked"]:
+        expires = None  # 已是永久，不缩短
+    else:
+        expires = now() + days * 86400
+    code = make_code()
+    if row:
+        conn.execute(
+            "UPDATE grants SET code_hash=?,expires_at=?,note=?,revoked=0,"
+            "updated_at=?,redeemed_at=NULL WHERE id=?",
+            (sha(normalize_code(code)), expires, note, now(), row["id"]))
+        conn.execute("DELETE FROM tokens WHERE grant_id=?", (row["id"],))
+    else:
+        conn.execute(
+            "INSERT INTO grants(email,code_hash,expires_at,note,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (email, sha(normalize_code(code)), expires, note, now(), now()))
+    return code, expires
+
+
+def regen_code(conn, email: str):
+    """只换新开通码不改期限（邮件补发用）。返回新码原文。"""
+    row = conn.execute("SELECT id FROM grants WHERE email=?", (email,)).fetchone()
+    if not row:
+        return ""
+    code = make_code()
+    conn.execute("UPDATE grants SET code_hash=?,revoked=0,updated_at=?,redeemed_at=NULL "
+                 "WHERE id=?", (sha(normalize_code(code)), now(), row["id"]))
+    conn.execute("DELETE FROM tokens WHERE grant_id=?", (row["id"],))
+    return code
+
+
+def send_code_email(email: str, code: str, expires) -> bool:
+    """把开通码发到买家邮箱（SMTP 配置只存服务器 env）。失败返回 False，不抛错、不记码。"""
+    user = os.environ.get("SMTP_USER", "")
+    password = os.environ.get("SMTP_PASSWORD", "")
+    if not user or not password or not code:
+        return False
+    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+    port = int(os.environ.get("SMTP_PORT", "465"))
+    when = "永久有效" if expires is None else (
+        "有效期至 " + time.strftime("%Y-%m-%d", time.localtime(expires)))
+    msg = EmailMessage()
+    msg["From"] = os.environ.get("SMTP_FROM", user)
+    msg["To"] = email
+    msg["Subject"] = "荔枝音乐 · 下载开通码"
+    msg.set_content(
+        "付款已收到，荔枝音乐歌曲下载已为你开通。\n\n"
+        f"开通码：{code}\n{when}\n\n"
+        "在荔枝音乐 App 点下载，输入这个邮箱和开通码即可下载。\n"
+        "开通码请勿转发。如非本人付款，请忽略此邮件。")
+    try:
+        if port == 465:
+            ctx = ssl.create_default_context()
+            with smtplib.SMTP_SSL(host, port, timeout=15, context=ctx) as smtp:
+                smtp.login(user, password)
+                smtp.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as smtp:
+                if os.environ.get("SMTP_STARTTLS") == "1":
+                    smtp.starttls(context=ssl.create_default_context())
+                smtp.login(user, password)
+                smtp.send_message(msg)
+        return True
+    except Exception:
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LizhiDownload/1.0"
 
@@ -222,14 +349,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def content_length(self) -> int:
-        try:
-            return int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            return -1
-
     def read_json(self) -> dict:
-        length = self.content_length()
+        length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > 65536:
             return {}
         try:
@@ -239,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def read_form(self) -> dict:
-        length = self.content_length()
+        length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > 65536:
             return {}
         raw = self.rfile.read(length).decode("utf-8", "replace")
@@ -314,7 +435,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path == "/download-api/health":
-            self.send_json(200, {"ok": True, "service": "lizhi-download"})
+            self.send_json(200, {"ok": True, "service": "lizhi-download", "port": PORT})
         elif path == "/download-api/status":
             self.handle_status()
         elif path == "/download-api/file":
@@ -322,7 +443,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/download-api/pay/config":
             cfg = pay_config(db())
             self.send_json(200, {"ok": True, "enabled": cfg["enabled"],
-                                 "priceCents": cfg["price_cents"], "days": cfg["days"]})
+                                 "paywatchEnabled": bool(cfg["plans"] and PAYWATCH_KEY),
+                                 "priceCents": cfg["price_cents"], "days": cfg["days"],
+                                 "plans": cfg["plans"]})
         elif path == "/download-api/pay/return":
             self.send_text(200, "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
                            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
@@ -342,7 +465,7 @@ class Handler(BaseHTTPRequestHandler):
                     "ok": True, "grants": [grant_public(r) for r in rows],
                     "orders": [dict(r) for r in orders],
                     "pay": {"enabled": cfg["enabled"], "priceCents": cfg["price_cents"],
-                            "days": cfg["days"],
+                            "days": cfg["days"], "plans": cfg["plans"],
                             "appidMasked": (cfg["appid"][:4] + "****" + cfg["appid"][-2:])
                             if len(cfg["appid"]) > 6 else ("已录入" if cfg["appid"] else ""),
                             "secretSet": bool(cfg["secret"])}})
@@ -356,6 +479,12 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_json()
         if path == "/download-api/pay/create":
             return self.handle_pay_create(body)
+        if path == "/download-api/paywatch/create":
+            return self.handle_paywatch_create(body)
+        if path == "/download-api/paywatch/grant":
+            return self.handle_paywatch_grant(body)
+        if path == "/download-api/paywatch/status":
+            return self.handle_pay_status(body)
         if path == "/download-api/pay/status":
             return self.handle_pay_status(body)
         if path == "/download-api/admin/login":
@@ -414,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
         note = str(body.get("note") or "").strip()[:100]
         if not EMAIL_RE.match(email):
             return self.fail(400, "邮箱格式不对")
-        if type(days) is not int or days not in ALLOWED_DAYS:
+        if days not in ALLOWED_DAYS:
             return self.fail(400, "期限只能选永久/30/90/365 天")
         code = make_code()
         expires = None if days == 0 else now() + days * 86400
@@ -471,15 +600,28 @@ class Handler(BaseHTTPRequestHandler):
         price = body.get("priceCents")
         days = body.get("days")
         if price is not None:
-            if type(price) is not int or price < 0 or price > 1000000:
+            if not isinstance(price, int) or price < 0 or price > 1000000:
                 return self.fail(400, "价格不对（单位：分）")
             conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_price_cents',?) "
                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(price),))
         if days is not None:
-            if type(days) is not int or days not in ALLOWED_DAYS:
+            if days not in ALLOWED_DAYS:
                 return self.fail(400, "期限只能选永久/30/90/365 天")
             conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_days',?) "
                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(days),))
+        plans = body.get("plans")
+        if plans is not None:
+            if not isinstance(plans, dict):
+                return self.fail(400, "套餐价格不对")
+            for d in PLAN_DAYS:
+                if str(d) not in plans:
+                    continue
+                value = plans[str(d)]
+                if type(value) is not int or value < 0 or value > 1000000:
+                    return self.fail(400, "套餐价格不对（单位：分，0 表示不上架）")
+                conn.execute("INSERT INTO settings(key,value) VALUES(?,?) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                             (f"plan_price_{d}", str(value)))
         if appid:
             if not re.fullmatch(r"[A-Za-z0-9_-]{4,64}", appid):
                 return self.fail(400, "appid 格式不对")
@@ -494,6 +636,7 @@ class Handler(BaseHTTPRequestHandler):
         cfg = pay_config(conn)
         self.send_json(200, {"ok": True, "enabled": cfg["enabled"],
                              "priceCents": cfg["price_cents"], "days": cfg["days"],
+                             "plans": cfg["plans"],
                              "secretSet": bool(cfg["secret"])})
 
     def handle_pay_create(self, body):
@@ -507,19 +650,22 @@ class Handler(BaseHTTPRequestHandler):
         key = "paycreate:" + self.client_ip()
         if self.attempt_blocked(conn, key):
             return self.fail(429, "下单太频繁，稍后再试")
+        plan = resolve_plan(cfg, body)
+        if not plan:
+            return self.fail(400, "这个开通期限还没上架，换一档试试")
         self.attempt_fail(conn, key, limit=20, lock_seconds=3600)
         order_id = "LZ" + time.strftime("%Y%m%d%H%M%S") + secrets.token_hex(4).upper()
         claim = secrets.token_urlsafe(32)
         conn.execute(
             "INSERT INTO orders(trade_order_id,email,amount_cents,days,claim_hash,created_at) "
             "VALUES(?,?,?,?,?,?)",
-            (order_id, email, cfg["price_cents"], cfg["days"], sha(claim), now()))
+            (order_id, email, plan["priceCents"], plan["days"], sha(claim), now()))
         conn.commit()
         params = {
             "version": "1.1",
             "appid": cfg["appid"],
             "trade_order_id": order_id,
-            "total_fee": f"{cfg['price_cents'] / 100:.2f}",
+            "total_fee": f"{plan['priceCents'] / 100:.2f}",
             "title": "荔枝音乐歌曲下载开通",
             "time": str(now()),
             "notify_url": PUBLIC_BASE + "/download-api/pay/notify",
@@ -543,7 +689,103 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"ok": True, "orderId": order_id, "claim": claim,
                              "payUrl": result.get("url") or result.get("url_qrcode"),
                              "qrUrl": result.get("url_qrcode") or "",
-                             "priceCents": cfg["price_cents"], "days": cfg["days"]})
+                             "priceCents": plan["priceCents"], "days": plan["days"]})
+
+    def handle_paywatch_create(self, body):
+        """微信收款监听下单：生成唯一金额订单，买家扫小号收款码付这个金额，
+        pay-watch 识别到账后回调 grant 自动开通发码。定价复用后台价格/天数设置。"""
+        conn = db()
+        cfg = pay_config(conn)
+        if not cfg["plans"] or not PAYWATCH_KEY:
+            return self.fail(503, "收费还没定，请联系站长")
+        plan = resolve_plan(cfg, body)
+        if not plan:
+            return self.fail(400, "这个开通期限还没上架，换一档试试")
+        email = str(body.get("email") or "").strip().lower()
+        if not EMAIL_RE.match(email):
+            return self.fail(400, "先填邮箱，支付后开通码发到邮箱")
+        key = "paycreate:" + self.client_ip()
+        if self.attempt_blocked(conn, key):
+            return self.fail(429, "下单太频繁，稍后再试")
+        self.attempt_fail(conn, key, limit=20, lock_seconds=3600)
+        try:
+            req = urllib.request.Request(
+                PAYWATCH_URL + "/orders",
+                data=json.dumps({"email": email, "baseCents": plan["priceCents"],
+                                 "days": plan["days"]}).encode(),
+                headers={"Content-Type": "application/json",
+                         "X-Pay-Watch-Key": PAYWATCH_KEY})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                order = json.loads(resp.read().decode("utf-8", "replace"))
+        except Exception:
+            return self.fail(502, "下单失败，稍后再试")
+        trade_id = "PW" + str(order["orderId"])
+        conn.execute(
+            "INSERT INTO orders(trade_order_id,email,amount_cents,days,claim_hash,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (trade_id, email, int(order["amountCents"]), plan["days"],
+             sha(str(order["claim"])), now()))
+        conn.commit()
+        self.send_json(200, {"ok": True, "orderId": trade_id,
+                             "claim": order["claim"],
+                             "amountCents": int(order["amountCents"]),
+                             "amount": order.get("amount"),
+                             "expiresAt": order.get("expiresAt"),
+                             "days": plan["days"]})
+
+    def handle_paywatch_grant(self, body):
+        """pay-watch 收款命中回调：按邮箱开通 + 生成开通码 + 邮件发码。
+        共享密钥鉴权；按订单幂等，重复回调不重复顺延；邮件没发出去时
+        返回 502 让 pay-watch 重试，补发时只换新码不改期限。"""
+        if not PAYWATCH_KEY:
+            return self.fail(503, "not configured")
+        provided = self.headers.get("X-Pay-Watch-Key") or ""
+        if not hmac.compare_digest(provided, PAYWATCH_KEY):
+            return self.fail(401, "unauthorized")
+        email = str(body.get("email") or "").strip().lower()
+        days = body.get("days")
+        amount = body.get("amountCents")
+        order_id = re.sub(r"[^A-Za-z0-9_-]", "", str(body.get("orderId") or ""))[:64]
+        txn_id = str(body.get("txnId") or "")[:64]
+        if not EMAIL_RE.match(email) or days not in ALLOWED_DAYS \
+                or not isinstance(amount, int) or amount <= 0 or not order_id:
+            return self.fail(400, "参数不对")
+        trade_id = "PW" + order_id
+        conn = db()
+        order = conn.execute("SELECT * FROM orders WHERE trade_order_id=?",
+                             (trade_id,)).fetchone()
+        if order and order["status"] == "paid" and order["email_sent"]:
+            return self.send_json(200, {"ok": True, "already": True, "emailSent": True})
+        if order and order["status"] == "paid":
+            # 已开通但邮件没发出去：换新码补发，不重复顺延期限
+            code = regen_code(conn, email)
+            grant = conn.execute("SELECT expires_at FROM grants WHERE email=?",
+                                 (email,)).fetchone()
+            expires = grant["expires_at"] if grant else None
+            conn.commit()
+        else:
+            code, expires = grant_with_code(
+                conn, email, days, "微信收款 " + (txn_id or trade_id))
+            if order:
+                conn.execute(
+                    "UPDATE orders SET status='paid',paid_at=?,transaction_id=? "
+                    "WHERE trade_order_id=?", (now(), txn_id, trade_id))
+            else:
+                conn.execute(
+                    "INSERT INTO orders(trade_order_id,email,amount_cents,days,"
+                    "claim_hash,status,transaction_id,created_at,paid_at) "
+                    "VALUES(?,?,?,?,?,'paid',?,?,?)",
+                    (trade_id, email, amount, days, sha(secrets.token_urlsafe(16)),
+                     txn_id, now(), now()))
+            conn.commit()
+        sent = send_code_email(email, code, expires)
+        if sent:
+            conn.execute("UPDATE orders SET email_sent=1 WHERE trade_order_id=?",
+                         (trade_id,))
+            conn.commit()
+            return self.send_json(200, {"ok": True, "emailSent": True,
+                                        "expiresAt": expires})
+        return self.fail(502, "已开通，开通码邮件发送失败，等待重试补发")
 
     def handle_pay_notify(self, form):
         conn = db()
@@ -589,20 +831,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "paid": False})
         grant = conn.execute("SELECT * FROM grants WHERE email=?",
                              (order["email"],)).fetchone()
-        if not grant or grant["revoked"] or (
-                grant["expires_at"] is not None and grant["expires_at"] <= now()):
+        if not grant or grant["revoked"]:
             return self.fail(401, "下载未开通或已停用")
-        # claim 只在首次领取后 10 分钟内可重领（防响应丢失重试），
-        # 之后作废，避免 claim 泄露后无限铸下载令牌分发。
-        if order["claimed_at"] and now() - order["claimed_at"] > 600:
-            return self.fail(401, "订单已领取，开通码已发到邮箱")
         token = secrets.token_urlsafe(32)
         conn.execute("INSERT INTO tokens(token_hash,grant_id,created_at) VALUES(?,?,?)",
                      (sha(token), grant["id"], now()))
         conn.execute("UPDATE grants SET redeemed_at=? WHERE id=?", (now(), grant["id"]))
-        if not order["claimed_at"]:
-            conn.execute("UPDATE orders SET claimed_at=? WHERE trade_order_id=?",
-                         (now(), order["trade_order_id"]))
         conn.commit()
         self.send_json(200, {"ok": True, "paid": True, "token": token,
                              "email": order["email"], "expiresAt": grant["expires_at"]})
@@ -752,7 +986,7 @@ border:1px dashed #e8b34b;border-radius:12px;padding:14px;text-align:center;marg
 <div class="meta">用户在 App 点下载，输入邮箱+开通码即可下载。重复开通同一邮箱会换新码，旧码作废。</div></div>
 <div id="grantMsg" class="msg"></div></div>
 
-<div class="card"><strong>虎皮椒支付（自动开通）</strong>
+<div class="card"><strong>支付定价（微信赞赏自动开通 / 虎皮椒）</strong>
 <div class="meta" id="payState" style="margin-top:8px">读取中…</div>
 <label for="payAppid">虎皮椒 appid（支付渠道 ID）</label>
 <input id="payAppid" type="text" autocomplete="off" placeholder="在虎皮椒后台「我的支付渠道」里">
@@ -760,9 +994,18 @@ border:1px dashed #e8b34b;border-radius:12px;padding:14px;text-align:center;marg
 <input id="paySecret" type="password" autocomplete="new-password" placeholder="留空表示不修改">
 <label for="payPrice">价格（元）</label>
 <input id="payPrice" type="number" min="0" step="0.01" inputmode="decimal" placeholder="如 9.90">
-<label for="payDays">开通期限</label>
+<label for="payDays">基准期限（旧版 App 默认档）</label>
 <select id="payDays"><option value="0">永久</option><option value="30">30 天</option>
 <option value="90">90 天</option><option value="365" selected>365 天</option></select>
+<label>套餐价格（元，买家在 App 里选天数；填 0 表示该档不上架）</label>
+<label for="plan30">30 天（元）</label>
+<input id="plan30" type="number" min="0" step="0.01" inputmode="decimal">
+<label for="plan90">90 天（元）</label>
+<input id="plan90" type="number" min="0" step="0.01" inputmode="decimal">
+<label for="plan365">365 天（元）</label>
+<input id="plan365" type="number" min="0" step="0.01" inputmode="decimal">
+<label for="plan0">永久（元）</label>
+<input id="plan0" type="number" min="0" step="0.01" inputmode="decimal">
 <button id="paySave" class="primary">保存支付配置</button>
 <div class="meta">回调地址已内置：https://music.xn--1lqq7iexp1vp.com/download-api/pay/notify<br>
 用户在 App 填邮箱付款，回调验签通过后自动按邮箱开通；赞赏+开通码仍可兜底。</div>
@@ -798,6 +1041,8 @@ async function load(){
         +(pay.priceCents?'，价格 ¥'+(pay.priceCents/100).toFixed(2):'，价格未设'));
     if(pay.priceCents) $('payPrice').value=(pay.priceCents/100).toFixed(2);
     $('payDays').value=String(pay.days??365);
+    for(const d of [30,90,365,0]){const pl=(pay.plans||[]).find(x=>x.days===d);
+      $('plan'+d).value=pl?(pl.priceCents/100).toFixed(2):'0.00';}
     $('orders').innerHTML=(d.orders&&d.orders.length)?d.orders.map(o=>`
       <div class="grant"><div class="row"><span class="email">${esc(o.email)}</span>
       <span class="pill ${o.status==='paid'?'ok':'off'}">${o.status==='paid'?'已支付':'待支付'}</span></div>
@@ -833,8 +1078,11 @@ $('grant').onclick=async()=>{try{
 }catch(e){$('grantMsg').textContent=e.message;$('grantMsg').className='msg err'}};
 $('paySave').onclick=async()=>{try{
   const price=Math.round(parseFloat($('payPrice').value||'0')*100);
+  const plans={};for(const d of [30,90,365,0])
+    plans[d]=Math.round(parseFloat($('plan'+d).value||'0')*100);
   const d=await api('/download-api/admin/pay-config',{appid:$('payAppid').value.trim(),
-    appsecret:$('paySecret').value.trim(),priceCents:price,days:Number($('payDays').value)});
+    appsecret:$('paySecret').value.trim(),priceCents:price,days:Number($('payDays').value),
+    plans});
   $('paySecret').value='';$('payAppid').value='';
   $('payMsg').textContent=d.enabled?'支付已启用，用户付款后自动开通':'已保存，还差配置才启用';
   $('payMsg').className='msg good';load();

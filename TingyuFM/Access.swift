@@ -69,6 +69,8 @@ enum SecureStore {
     @Published var paywatchEnabled = false
     @Published var payPriceCents = 0
     @Published var payDays = 365
+    /// 开通套餐档位（服务器下发）：买家选天数，价格以服务器为准
+    @Published var payPlans: [PayPlan] = []
     private var payOrderId = UserDefaults.standard.string(forKey: "tingyu.payOrderId") ?? ""
     private var payClaim = SecureStore.migrated("tingyu.payClaim")
     private var payOrderEmail = UserDefaults.standard.string(forKey: "tingyu.payOrderEmail") ?? ""
@@ -257,16 +259,25 @@ enum SecureStore {
         paywatchEnabled = json["paywatchEnabled"] as? Bool ?? false
         payPriceCents = json["priceCents"] as? Int ?? 0
         payDays = json["days"] as? Int ?? 365
+        payPlans = (json["plans"] as? [[String: Any]] ?? []).compactMap { item in
+            guard let days = item["days"] as? Int,
+                  let price = item["priceCents"] as? Int, price > 0 else { return nil }
+            return PayPlan(days: days, priceCents: price)
+        }
+        if payPlans.isEmpty, payPriceCents > 0 {
+            payPlans = [PayPlan(days: payDays, priceCents: payPriceCents)]
+        }
     }
 
     /// 下单，返回虎皮椒支付链接（微信/支付宝）。订单与 claim 存本地，付完轮询开通。
-    func createPayOrder(email: String) async throws -> URL {
+    func createPayOrder(email: String, days: Int? = nil) async throws -> URL {
         let boundEmail = try requireBoundEmail(email)
         var request = URLRequest(url: URL(string: downloadBase + "/pay/create")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(
-            withJSONObject: ["email": boundEmail])
+        var payload: [String: Any] = ["email": boundEmail]
+        if let days { payload["days"] = days }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
@@ -286,13 +297,14 @@ enum SecureStore {
     /// 微信赞赏下单：服务器生成唯一金额（定价+尾数），扫小号赞赏码付这个
     /// 金额，服务器监听到账后自动开通并把开通码发到邮箱。
     /// 返回实际要付的金额（分）。订单与 claim 存本地，付完轮询开通。
-    func createPaywatchOrder(email: String) async throws -> Int {
+    func createPaywatchOrder(email: String, days: Int? = nil) async throws -> Int {
         let boundEmail = try requireBoundEmail(email)
         var request = URLRequest(url: URL(string: downloadBase + "/paywatch/create")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(
-            withJSONObject: ["email": boundEmail])
+        var payload: [String: Any] = ["email": boundEmail]
+        if let days { payload["days"] = days }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
