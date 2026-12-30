@@ -101,6 +101,10 @@ def db() -> sqlite3.Connection:
       window_start INTEGER NOT NULL DEFAULT 0
     );
     """)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(orders)")]
+    if "claimed_at" not in cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN claimed_at INTEGER")
+        conn.commit()
     return conn
 
 
@@ -218,8 +222,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def content_length(self) -> int:
+        try:
+            return int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return -1
+
     def read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self.content_length()
         if length <= 0 or length > 65536:
             return {}
         try:
@@ -229,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def read_form(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self.content_length()
         if length <= 0 or length > 65536:
             return {}
         raw = self.rfile.read(length).decode("utf-8", "replace")
@@ -304,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif path == "/download-api/health":
-            self.send_json(200, {"ok": True, "service": "lizhi-download", "port": PORT})
+            self.send_json(200, {"ok": True, "service": "lizhi-download"})
         elif path == "/download-api/status":
             self.handle_status()
         elif path == "/download-api/file":
@@ -404,7 +414,7 @@ class Handler(BaseHTTPRequestHandler):
         note = str(body.get("note") or "").strip()[:100]
         if not EMAIL_RE.match(email):
             return self.fail(400, "邮箱格式不对")
-        if days not in ALLOWED_DAYS:
+        if type(days) is not int or days not in ALLOWED_DAYS:
             return self.fail(400, "期限只能选永久/30/90/365 天")
         code = make_code()
         expires = None if days == 0 else now() + days * 86400
@@ -461,12 +471,12 @@ class Handler(BaseHTTPRequestHandler):
         price = body.get("priceCents")
         days = body.get("days")
         if price is not None:
-            if not isinstance(price, int) or price < 0 or price > 1000000:
+            if type(price) is not int or price < 0 or price > 1000000:
                 return self.fail(400, "价格不对（单位：分）")
             conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_price_cents',?) "
                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(price),))
         if days is not None:
-            if days not in ALLOWED_DAYS:
+            if type(days) is not int or days not in ALLOWED_DAYS:
                 return self.fail(400, "期限只能选永久/30/90/365 天")
             conn.execute("INSERT INTO settings(key,value) VALUES('xunhu_days',?) "
                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(days),))
@@ -579,12 +589,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "paid": False})
         grant = conn.execute("SELECT * FROM grants WHERE email=?",
                              (order["email"],)).fetchone()
-        if not grant or grant["revoked"]:
+        if not grant or grant["revoked"] or (
+                grant["expires_at"] is not None and grant["expires_at"] <= now()):
             return self.fail(401, "下载未开通或已停用")
+        # claim 只在首次领取后 10 分钟内可重领（防响应丢失重试），
+        # 之后作废，避免 claim 泄露后无限铸下载令牌分发。
+        if order["claimed_at"] and now() - order["claimed_at"] > 600:
+            return self.fail(401, "订单已领取，开通码已发到邮箱")
         token = secrets.token_urlsafe(32)
         conn.execute("INSERT INTO tokens(token_hash,grant_id,created_at) VALUES(?,?,?)",
                      (sha(token), grant["id"], now()))
         conn.execute("UPDATE grants SET redeemed_at=? WHERE id=?", (now(), grant["id"]))
+        if not order["claimed_at"]:
+            conn.execute("UPDATE orders SET claimed_at=? WHERE trade_order_id=?",
+                         (now(), order["trade_order_id"]))
         conn.commit()
         self.send_json(200, {"ok": True, "paid": True, "token": token,
                              "email": order["email"], "expiresAt": grant["expires_at"]})
