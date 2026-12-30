@@ -19,7 +19,7 @@
 - **本地歌曲（离线播放）**：在 App 内下载的歌存 `Documents/Downloads`，个人中心「本地歌曲」里集中列出（封面、音质徽标、文件大小、总占用），全部播放或点任意一首离线播放，不走网络也不用登录授权，播放页标「本地」；下载时歌词一并拉下来存本地（`Documents/Downloads/.lyrics`），离线播放也有同步歌词，旧版本下载没带歌词的歌联网打开本地歌曲时自动补齐，清理缓存不清歌词，删本地歌曲时连歌词一起删；左滑可删本地文件（收藏不受影响）。已下载的歌在曲目行显示红色对勾，之后在任何列表点它都优先放本地文件；下载时登记文件名与歌曲对应关系，同名歌不串，旧版本下载的文件按歌名自动对应
 - **个人中心**：右上角「我」打开，显示邮箱、登录状态、播放通道、收藏/专辑/歌曲数、本地歌曲数与占用；歌曲下载显示已开通/未开通，已开通带到期时间和剩余天数（永久显示永久有效）；未登录时在个人中心里邮箱授权
 - **清理缓存**：个人中心显示缓存占用，点「清理缓存」确认后清掉封面等磁盘与内存缓存并报腾出多少；收藏、登录和本地歌曲不删，封面下次打开重新加载
-- **邮箱授权**：与音乐站同一套名单制——名单内邮箱验证后走自有服务器直连，其余走免费通道；发码、验证、退出，会话本地保存，播放前取授权音频链接
+- **邮箱授权**：与音乐站同一套邮箱授权，全部走自有服务器；发码、验证、退出，会话本地保存，播放前取授权音频链接
 - **开源许可（Open Source Licenses）**：个人中心「Open Source Licenses」英文页，仓库根目录 `LICENSE` 为 MIT 全文；App 无第三方开源库，只用 Apple 系统框架（SwiftUI、AVFoundation、MediaPlayer、CryptoKit、ImageIO、UIKit、Foundation），本地包 TingyuCore 是本项目代码、同 MIT
 
 曲库目录打包在 `TingyuFM/Resources/catalog.json`；音频与歌词走音乐站接口，不打包进 App；播放时拉到的歌词会存本地，下载的歌离线也有歌词。
@@ -60,7 +60,7 @@ TingyuFM/            App 本体（SwiftUI）
   Player.swift       AVPlayer 播放、歌词、队列、锁屏信息
   LocalLibrary.swift 本地歌曲扫描、离线播放对应、删除
   LyricsStore.swift  离线歌词存取（下载时一并存、播放先读本地）
-  Access.swift       邮箱授权（名单直连 / 免费通道）
+  Access.swift       邮箱授权（自有服务器）
   Resources/         曲库目录 catalog.json
   Assets.xcassets/   AppIcon（构建时生成）
 Packages/TingyuCore/ 数据模型（Album / Track）

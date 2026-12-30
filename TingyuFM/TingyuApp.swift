@@ -1570,7 +1570,7 @@ struct LoginView: View {
 
     private var loginCard: some View {
         VStack(spacing: 12) {
-            Text("名单内邮箱走自有服务器直连，其余走免费通道")
+            Text("邮箱授权走自有服务器")
                 .font(.caption).foregroundStyle(Color.sub)
                 .frame(maxWidth: .infinity, alignment: .leading)
             field("邮箱", text: $access.email, keyboard: .emailAddress)

@@ -55,7 +55,7 @@ enum SecureStore {
     }
 }
 
-// 邮箱授权：与音乐站同一接口。名单内走自有服务器，其余走免费通道。
+// 邮箱授权：与音乐站同一接口，全部走自有服务器。
 @MainActor final class Access: ObservableObject {
     @Published var email = UserDefaults.standard.string(forKey: "tingyu.email") ?? ""
     @Published var loggedIn = false
@@ -120,7 +120,7 @@ enum SecureStore {
     private let free = "https://music.xn--1lqq7iexp1vp.com/api-free/server-access"
     private var base: String { channel == "free" ? free : paid }
     /// 个人中心显示的播放通道。
-    var channelLabel: String { channel == "free" ? "免费通道" : "自有服务器直连" }
+    var channelLabel: String { "自有服务器" }
 
     init() {
         loggedIn = !token.isEmpty && expiresAt > Date().timeIntervalSince1970 * 1000
