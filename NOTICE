@@ -12,12 +12,14 @@ FOR A PARTICULAR PURPOSE. See the MIT License for more details.
 
 TingyuCore is part of this project and is covered by the same MIT License.
 
-Third-Party Libraries
+Third-party components
 
-This app does not use any third-party open-source libraries. It is built only
-with Apple system frameworks, including SwiftUI, AVFoundation, MediaPlayer,
-CryptoKit, ImageIO, UIKit, and Foundation, which are provided by Apple under
-the Apple Developer Program License Agreement.
+TingyuFM/Kumone Swift files are adapted from Kumone by missuo and contributors
+https://github.com/missuo/kumone/tree/ba56e8b6eb0fd5d97f3ae30f2e74d4293e7abbdd
+LGPL-3.0-only. See TingyuFM/Kumone/Kumone-LGPL.txt and Kumone-GPL.txt.
+Changes for TingyuFM: iOS image and color types, main-actor palette cache,
+standalone backdrop and feature card model, localized descriptions.
+The MIT license below applies to original TingyuFM code.
 
 MIT License
 
