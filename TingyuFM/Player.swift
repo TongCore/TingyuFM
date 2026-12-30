@@ -3,7 +3,7 @@ import MediaPlayer
 import TingyuCore
 import UIKit
 
-@MainActor final class Player: ObservableObject {
+@MainActor final class Player: NSObject, ObservableObject, MPNowPlayingSessionDelegate {
     @Published var queue: [Track] = []
     @Published var index = 0
     @Published var playing = false
@@ -20,6 +20,7 @@ import UIKit
     private lazy var session: MPNowPlayingSession = {
         let session = MPNowPlayingSession(players: [av])
         session.automaticallyPublishesNowPlayingInfo = false
+        session.delegate = self
         return session
     }()
     private var activationPending = false
@@ -34,13 +35,91 @@ import UIKit
     /// 不挡一下歌词高亮和自动滚动会先跳回去再跳回来。
     private var seekTarget: (time: Double, at: Date)?
 
+    private static let diagnosticClock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS Z"
+        return formatter
+    }()
+    private var events: [String] = []
+    private var diagnosticObservers: [NSObjectProtocol] = []
+
+    deinit {
+        for observer in diagnosticObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    nonisolated func nowPlayingSessionDidChangeActive(_ session: MPNowPlayingSession) {
+        Task { @MainActor [weak self] in self?.record("系统会话激活状态变化") }
+    }
+
+    nonisolated func nowPlayingSessionDidChangeCanBecomeActive(_ session: MPNowPlayingSession) {
+        Task { @MainActor [weak self] in self?.record("系统会话可用性变化") }
+    }
+
+    private func observeDiagnostics() {
+        let names: [(Notification.Name, String)] = [
+            (UIApplication.didEnterBackgroundNotification, "进入后台"),
+            (UIApplication.willEnterForegroundNotification, "即将返回前台"),
+            (UIApplication.willResignActiveNotification, "App 即将失去焦点"),
+            (AVAudioSession.routeChangeNotification, "音频输出变化"),
+            (AVAudioSession.mediaServicesWereLostNotification, "系统媒体服务断开")
+        ]
+        for (name, label) in names {
+            let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.record(label) }
+            }
+            diagnosticObservers.append(observer)
+        }
+        record("播放器初始化")
+    }
+
+    private func snapshot(_ event: String) -> String {
+        let audio = AVAudioSession.sharedInstance()
+        let outputs = audio.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let state: String
+        switch av.timeControlStatus {
+        case .paused: state = "暂停"
+        case .waitingToPlayAtSpecifiedRate: state = "等待"
+        case .playing: state = "播放"
+        @unknown default: state = "未知"
+        }
+        let info = session.nowPlayingInfoCenter.nowPlayingInfo
+        let id = (info?[MPMediaItemPropertyPersistentID] as? NSNumber)?.uint64Value
+        let matched = current.map { id == Self.persistentID(for: $0) } ?? false
+        let stamp = Self.diagnosticClock.string(from: Date())
+        return "\(stamp) \(event) | \(state) rate=\(av.rate) active=\(session.isActive) canActivate=\(session.canBecomeActive) pending=\(activationPending) info=\(info != nil) matched=\(matched) otherAudio=\(audio.isOtherAudioPlaying) output=\(outputs)"
+    }
+
+    private func record(_ event: String) {
+        events.append(snapshot(event))
+        if events.count > 100 { events.removeFirst(events.count - 100) }
+    }
+
+    func diagnosticReport(mark: Bool = false) -> String {
+        if mark { record("用户标记：刚刚跳错 App") }
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        let header = """
+        荔枝音乐 \(version) (\(build)) · iOS \(UIDevice.current.systemVersion)
+        Bundle ID \(bundle.bundleIdentifier ?? "?")
+        active 为本 App 播放会话状态，matched 为媒体信息与选曲是否一致。
+        iOS 未提供灵动岛点按记录或目标 App。用户标记时间为返回后手动记录。
+        """
+        return ([header, snapshot("当前状态"), "最近事件（从早到晚）"] + events).joined(separator: "\n")
+    }
+
+    func clearDiagnostics() { events.removeAll() }
+
     private func activateAudioSession() -> Bool {
         do {
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playback, mode: .default, options: [])
             try audio.setActive(true)
+            record("音频激活成功")
             return true
         } catch {
+            record("音频激活失败 code=\((error as NSError).code)")
             av.pause()
             playing = false
             self.error = "无法激活音频会话：\(error.localizedDescription)"
@@ -52,12 +131,14 @@ import UIKit
     private func claimNowPlaying(retry: Bool = true) {
         guard playing, av.currentItem != nil, !activationPending else { return }
         refreshNowPlaying()
+        record(retry ? "检查播放会话" : "重试播放会话")
         guard !session.isActive else { return }
         activationPending = true
         session.becomeActiveIfPossible { [weak self] success in
             Task { @MainActor in
                 guard let self else { return }
                 self.activationPending = false
+                self.record(success ? "激活回调成功" : "激活回调失败")
                 guard self.playing else { return }
                 if success {
                     self.refreshNowPlaying()
@@ -93,12 +174,15 @@ import UIKit
 
     init(access: Access) {
         self.access = access
+        super.init()
+        observeDiagnostics()
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             Task { @MainActor in
                 guard let self,
                       let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                       let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                self.record(type == .began ? "音频中断开始" : "音频中断结束")
                 if type == .began {
                     self.resumeAfterInterruption = self.playing
                     self.playing = false
@@ -117,6 +201,7 @@ import UIKit
             forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.current != nil else { return }
+                self.record("系统媒体服务重置")
                 if self.playing { self.resumePlayback() } else { self.refreshNowPlaying() }
             }
         }
@@ -124,6 +209,7 @@ import UIKit
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
+                self?.record("App 恢复前台活动")
                 guard let self, self.playing, self.av.timeControlStatus == .playing else { return }
                 self.claimNowPlaying()
             }
@@ -137,8 +223,10 @@ import UIKit
         }
         // 缓冲结束后再次检查系统是否已激活会话。
         statusObservation = av.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
-            guard player.timeControlStatus == .playing else { return }
+            let started = player.timeControlStatus == .playing
             Task { @MainActor in
+                self?.record("播放状态变化")
+                guard started else { return }
                 guard let self, self.playing, self.av.timeControlStatus == .playing else { return }
                 self.claimNowPlaying()
             }
@@ -146,27 +234,27 @@ import UIKit
         let center = session.remoteCommandCenter
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.resumePlayback() }
+            Task { @MainActor in self?.record("收到遥控：播放"); self?.resumePlayback() }
             return .success
         }
         center.pauseCommand.isEnabled = true
         center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.av.pause(); self?.playing = false; self?.refreshNowPlaying() }
+            Task { @MainActor in self?.record("收到遥控：暂停"); self?.av.pause(); self?.playing = false; self?.refreshNowPlaying() }
             return .success
         }
         center.togglePlayPauseCommand.isEnabled = true
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.toggle() }
+            Task { @MainActor in self?.record("收到遥控：切换播放"); self?.toggle() }
             return .success
         }
         center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.next() }; return .success }
+        center.nextTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.record("收到遥控：下一首"); self?.next() }; return .success }
         center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.previous() }; return .success }
+        center.previousTrackCommand.addTarget { [weak self] _ in Task { @MainActor in self?.record("收到遥控：上一首"); self?.previous() }; return .success }
         center.changePlaybackPositionCommand.isEnabled = true
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
-            Task { @MainActor in self?.seek(event.positionTime) }
+            Task { @MainActor in self?.record("收到遥控：拖动进度"); self?.seek(event.positionTime) }
             return .success
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in

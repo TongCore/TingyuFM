@@ -1652,6 +1652,18 @@ struct LoginView: View {
             .accessibilityLabel("清理缓存")
             Divider().padding(.leading, 52)
             NavigationLink {
+                PlaybackDiagnosticsView(player: player)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "waveform.path.ecg").frame(width: 28)
+                    Text("灵动岛诊断报告").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(Color.sub)
+                }
+                .padding(.horizontal, 16).frame(height: 54).contentShape(.rect)
+            }.buttonStyle(.plain)
+            Divider().padding(.leading, 52)
+            NavigationLink {
                 OpenSourceLicensesView()
             } label: {
                 HStack(spacing: 12) {
