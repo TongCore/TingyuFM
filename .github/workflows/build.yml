@@ -16,6 +16,10 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+      - name: Check login animation transitions
+        run: |
+          swiftc TingyuFM/LoginMotion.swift scripts/LoginMotionTests.swift -o "$RUNNER_TEMP/login-motion-tests"
+          "$RUNNER_TEMP/login-motion-tests"
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Build IPA
