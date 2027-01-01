@@ -143,7 +143,7 @@ enum SecureStore {
         return result
     }
 
-    func sendCode() async {
+    func sendCode() async -> Bool {
         email = Self.normalizedEmail(email)
         message = "发送中…"
         do {
@@ -151,10 +151,18 @@ enum SecureStore {
                 channel = value; UserDefaults.standard.set(value, forKey: "tingyu.channel")
             }
             let result = try await call("request", ["email": email])
-            challenge = result["challenge"] as? String ?? ""
+            guard let id = result["challenge"] as? String, !id.isEmpty else {
+                message = "发送失败，请重试"
+                return false
+            }
+            challenge = id
             UserDefaults.standard.set(email, forKey: "tingyu.email")
-            message = "授权码已发送到邮箱"
-        } catch { message = error.localizedDescription }
+            message = "验证码已发送到邮箱"
+            return true
+        } catch {
+            message = error.localizedDescription
+            return false
+        }
     }
 
     func verify(code: String) async {

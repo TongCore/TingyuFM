@@ -179,6 +179,8 @@ private struct SignInScreen: View {
     @Binding var verifying: Bool
     @FocusState private var emailFocused: Bool
     @State private var codeFocused = false
+    @State private var sentTo: String?
+    @State private var resendAfter = Date.distantPast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var loginFocus: LoginTheaterFocus? {
@@ -222,6 +224,46 @@ private struct SignInScreen: View {
         .foregroundStyle(Color.ink)
     }
 
+    private var hasChallenge: Bool {
+        sentTo == Access.normalizedEmail(access.email)
+    }
+
+    private func requestCode() {
+        guard !sending, !verifying, !hasChallenge || Date() >= resendAfter else { return }
+        sending = true
+        endEditing()
+        Task {
+            let sent = await access.sendCode()
+            sending = false
+            guard sent else { return }
+            sentTo = Access.normalizedEmail(access.email)
+            resendAfter = Date().addingTimeInterval(60)
+            code = ""
+            revealCode = false
+            codeFocused = true
+        }
+    }
+
+    private func submitCode() {
+        guard !sending, !verifying, !access.loggedIn, code.count == 6 else { return }
+        guard hasChallenge else {
+            access.message = "请先向当前邮箱发送验证码"
+            return
+        }
+        let submitted = code
+        verifying = true
+        endEditing()
+        revealCode = false
+        Task {
+            await access.verify(code: submitted)
+            if access.loggedIn {
+                try? await Task.sleep(for: .milliseconds(1050))
+            }
+            verifying = false
+            if !access.loggedIn { codeFocused = true }
+        }
+    }
+
     private var greetingText: String {
         switch Calendar.current.component(.hour, from: Date()) {
         case 5..<12: return "上午好"
@@ -260,38 +302,38 @@ private struct SignInScreen: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color.brand)
                         .frame(width: 54, height: 46)
-                        .accessibilityLabel(revealCode ? "隐藏授权码" : "显示授权码")
+                        .accessibilityLabel(revealCode ? "隐藏验证码" : "显示验证码")
                     }
             }
             .overlay { LoginTheaterView(focus: loginFocus) }
-            HStack(spacing: 10) {
-                Button {
-                    sending = true
-                    Task {
-                        await access.sendCode()
-                        sending = false
-                    }
-                } label: {
-                    Text(sending ? "发送中…" : "发送授权码").foregroundStyle(Color.brand)
-                        .frame(maxWidth: .infinity).frame(height: 48)
-                        .background(Color.softBrand, in: .capsule)
-                }
-                Button {
-                    verifying = true
-                    endEditing()
+            .onChange(of: code) { _, value in
+                if value.count == 6 && hasChallenge { submitCode() }
+            }
+            .onChange(of: access.email) { old, new in
+                if Access.normalizedEmail(old) != Access.normalizedEmail(new) {
+                    code = ""
                     revealCode = false
-                    Task {
-                        await access.verify(code: code)
-                        if access.loggedIn {
-                            try? await Task.sleep(for: .milliseconds(1050))
-                        }
-                        verifying = false
+                    access.message = ""
+                }
+            }
+            HStack(spacing: 10) {
+                TimelineView(.periodic(from: .now, by: 1)) { clock in
+                    let remaining = hasChallenge ? max(0, Int(ceil(resendAfter.timeIntervalSince(clock.date)))) : 0
+                    Button(action: requestCode) {
+                        Text(sending ? "发送中…" : remaining > 0 ? "重新发送 (\(remaining)s)" : "发送验证码")
+                            .foregroundStyle(remaining > 0 ? Color.sub : Color.brand)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                            .frame(maxWidth: .infinity).frame(height: 48)
+                            .background(Color.softBrand, in: .capsule)
                     }
-                } label: {
+                    .disabled(remaining > 0)
+                }
+                Button(action: submitCode) {
                     Text(verifying ? "登录中…" : "登录").foregroundStyle(.white)
                         .frame(maxWidth: .infinity).frame(height: 48)
                         .background(Color.brand, in: .capsule)
                 }
+                .disabled(code.count != 6)
             }
             .font(.subheadline.weight(.semibold))
             if !access.message.isEmpty {
@@ -333,9 +375,32 @@ private struct LoginCodeField: UIViewRepresentable {
         var source: LoginCodeField
         init(_ source: LoginCodeField) { self.source = source }
 
-        func textFieldDidBeginEditing(_ field: UITextField) { source.editing = true }
-        func textFieldDidEndEditing(_ field: UITextField) { source.editing = false }
-        @objc func changed(_ field: UITextField) { source.text = field.text ?? "" }
+        func textFieldDidBeginEditing(_ field: UITextField) { if !source.editing { source.editing = true } }
+        func textFieldDidEndEditing(_ field: UITextField) { if source.editing { source.editing = false } }
+        // A complete code from Paste or AutoFill replaces any partial entry.
+        func textField(_ field: UITextField, shouldChangeCharactersIn range: NSRange,
+                       replacementString input: String) -> Bool {
+            if input.isEmpty { return true }
+            let digits = input.filter { $0.isASCII && $0.isNumber }
+            guard !digits.isEmpty, digits.count <= 6,
+                  input.allSatisfy({ ($0.isASCII && $0.isNumber) || $0.isWhitespace || $0 == "-" })
+            else { return false }
+            if digits.count == 6 {
+                field.text = digits
+                field.sendActions(for: .editingChanged)
+                return false
+            }
+            return digits == input && (field.text ?? "").utf16.count - range.length + digits.count <= 6
+        }
+
+        @objc func changed(_ field: UITextField) {
+            let value = field.text ?? ""
+            guard value.count <= 6, value.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                field.text = source.text
+                return
+            }
+            source.text = value
+        }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -345,8 +410,8 @@ private struct LoginCodeField: UIViewRepresentable {
         field.delegate = context.coordinator
         field.keyboardType = .numberPad
         field.textContentType = .oneTimeCode
-        field.placeholder = "6 位授权码"
-        field.accessibilityLabel = "6 位授权码"
+        field.placeholder = "6 位验证码"
+        field.accessibilityLabel = "6 位验证码"
         field.font = .preferredFont(forTextStyle: .body)
         field.adjustsFontForContentSizeCategory = true
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -358,6 +423,9 @@ private struct LoginCodeField: UIViewRepresentable {
         context.coordinator.source = self
         field.isEnabled = enabled
         if !editing && field.isFirstResponder { field.resignFirstResponder() }
+        if enabled && editing && !field.isFirstResponder && field.window != nil {
+            field.becomeFirstResponder()
+        }
         if field.isSecureTextEntry == revealed {
             let selection = field.selectedTextRange
             field.isSecureTextEntry = !revealed
