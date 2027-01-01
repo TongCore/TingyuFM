@@ -5,6 +5,7 @@ enum LoginTheaterFocus: Hashable { case email, code }
 /// The artwork and fields share one coordinate system. Only focus goes to the actors.
 struct LoginTheaterView: View {
     let focus: LoginTheaterFocus?
+    var celebrating = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var start = Date()
     @State private var initialPeek: CGFloat = 0
@@ -16,7 +17,7 @@ struct LoginTheaterView: View {
     var body: some View {
         TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { clock in
             let time = CGFloat(max(0, clock.date.timeIntervalSince(start)))
-            let pose = Pose(focus: focus, t: reduceMotion ? 6 : time, initial: initialPeek)
+            let pose = Pose(focus: focus, t: reduceMotion ? 8 : time, initial: initialPeek, celebrating: celebrating)
             ZStack(alignment: .topLeading) {
                 Canvas { context, size in
                     pose.draw(&context, width: size.width)
@@ -52,14 +53,39 @@ struct LoginTheaterView: View {
 
         var peek: CGFloat { initial + ((focus == .email ? 1 : 0) - initial) * ease(0, 0.55) }
         var secret: Bool { focus == .code }
-        var hit: Bool { secret && t >= 4.35 && t < 4.8 }
-        var laugh: Bool { secret && t >= 4.8 }
+        var celebrating = false
+        enum Scene {
+            case welcome, peek, lookAway, grin, turn, reach, discover, windup, strike, squash, rebound, laugh, celebrate
+        }
+        var scene: Scene {
+            if celebrating { return .celebrate }
+            guard secret else { return focus == .email ? .peek : .welcome }
+            switch t {
+            case ..<1.8: return .lookAway
+            case ..<2.55: return .grin
+            case ..<2.95: return .turn
+            case ..<3.94: return .reach
+            case ..<4.58: return .discover
+            case ..<5.12: return .windup
+            case ..<5.25: return .strike
+            case ..<5.48: return .squash
+            case ..<5.98: return .rebound
+            default: return .laugh
+            }
+        }
+        var hit: Bool { scene == .squash }
+        var laugh: Bool { scene == .laugh || celebrating }
         var line: String {
-            if focus == .email { return "脖子有点长，别介意，我就看一眼" }
-            if !secret { return "来了？就等你开播啦！" }
-            if laugh { return "哈哈哈哈，被逮到了！" }
-            if hit { return "手往哪儿伸！" }
-            return t < 1.7 ? "哎，左边那是什么？" : "嘘，我就看一眼……"
+            switch scene {
+            case .welcome: return "来了？就等你开播啦！"
+            case .peek: return "脖子有点长，别介意，我就看一眼"
+            case .lookAway: return "哎，左边那是什么？"
+            case .grin, .turn, .reach, .discover: return "嘘，我就看一眼……"
+            case .windup, .strike: return "挂件：…………"
+            case .squash, .rebound: return "挂件：手往哪儿伸！"
+            case .laugh: return "哈哈哈哈，活该！"
+            case .celebrate: return "登录成功，一起听歌吧！"
+            }
         }
 
         func draw(_ c: inout GraphicsContext, width w: CGFloat) {
@@ -70,7 +96,7 @@ struct LoginTheaterView: View {
             let scale = min(1, w / 300)
             let center = w * 0.47
             let bob = sin(t * 3) * 1.5
-            let left = secret ? ease(0.3, 0.8) - ease(4, 4.35) : 0
+            let left = secret ? ease(0.3, 0.8) - ease(4.48, 4.76) : 0
             let ground = LoginTheaterView.stageHeight - 12
             let emailY = LoginTheaterView.stageHeight + LoginTheaterView.gap + LoginTheaterView.fieldHeight / 2
             let codeY = emailY + LoginTheaterView.fieldHeight + LoginTheaterView.gap
@@ -113,68 +139,148 @@ struct LoginTheaterView: View {
             let redX = center - 101 * scale
             let neckX = center - 37 * scale
             let boxX = center + 31 * scale
-            let guardX = center + 91 * scale + 3 * sin(t * 2) - left * 12
-            let bounce = laugh ? abs(sin((t-4.8)*12)) * 7 * (1-ease(5.4,6)) : 0
-            for x in [redX, boxX] {
+            let guardX = center + 94 * scale + 4 * sin(t * 2) - 14 * left
+            let jump = celebrating ? abs(sin(t * 10)) * 10 : 0
+            let chuckle = laugh ? abs(sin(t * 13)) * 4 : 0
+            let base = c
+            func caption(_ text: String, _ x: CGFloat, _ y: CGFloat, _ size: CGFloat) {
+                c.draw(Text(text).font(.system(size: size, weight: .bold)).foregroundColor(ink),
+                       at: CGPoint(x: x, y: y))
+            }
+            func legs(_ x: CGFloat, _ bottom: CGFloat) {
                 for side: CGFloat in [-1, 1] {
                     let foot = x + side * 10
-                    stroke(.init(x:foot,y:ground-26), .init(x:foot,y:ground), ink, 2)
-                    stroke(.init(x:foot,y:ground), .init(x:foot+side*5,y:ground), ink, 2)
+                    stroke(.init(x: foot, y: bottom-23), .init(x: foot, y: bottom), ink, 2)
+                    stroke(.init(x: foot, y: bottom), .init(x: foot+side*5, y: bottom), ink, 2)
                 }
             }
-            // Headphone-wearing lychee.
-            let ry = ground - 34 - bounce
-            shape(redX, ry-3, 56, 56, 28, ink)
-            shape(redX, ry, 53, 53, 26, .brand)
-            for side: CGFloat in [-1, 1] { shape(redX+side*26, ry, 8, 18, 4, ink) }
-            face(redX, ry-5, grin: !secret || hit || laugh)
 
-            // The neck bends over the others and lands in the reserved email gutter.
-            let hx = neckX + (w-26-neckX)*peek - 18*left
-            let hy = 70 + (emailY-70)*peek + bob
+            // Headphones, a slice of melon and a full belly laugh.
+            let ry = ground - 34 - chuckle - jump
+            legs(redX, ground-jump)
+            shape(redX, ry-3, 55, 55, 27, ink)
+            shape(redX, ry, 52, 52, 26, .brand)
+            for side: CGFloat in [-1, 1] { shape(redX+side*25, ry, 8, 18, 4, ink) }
+            face(redX, ry-5, grin: !secret || laugh)
+            if laugh {
+                shape(redX, ry+9, 35, 19, 9, ink)
+                shape(redX, ry+3, 30, 4, 2, .white)
+                shape(redX, ry+15, 18, 6, 3, .pink)
+            }
+            if secret && t > 1.6 {
+                let melon = redX + 19 - chuckle
+                stroke(.init(x:redX+22,y:ry+1), .init(x:melon,y:ry+13), ink, 2,
+                       via:.init(x:redX+34,y:ry+8))
+                caption("🍉", melon, ry+12, 18)
+            } else if scene == .lookAway { caption("♫", redX, 67+bob, 18) }
+
+            // Stretch from a fixed collar. The other actors keep looking left.
+            let hx = neckX + (w-29-neckX)*peek - 20*left
+            let hy = 71 + (emailY-71)*peek + bob - jump
             stroke(.init(x:neckX,y:135), .init(x:hx,y:hy), purple, 16,
                    via: .init(x:neckX+peek*78,y:85-peek*110))
-            shape(neckX, 133, 42, 30, 8, purple)
-            shape(neckX, 132, 7, 21, 3, .orange)
-            shape(hx, hy, 46, 47, 15, purple)
-            shape(hx, hy-19, 47, 13, 6, .indigo)
-            face(hx, hy-3, grin: laugh)
+            shape(neckX, 133, 41, 30, 7, purple)
+            for side: CGFloat in [-1, 1] {
+                stroke(.init(x:neckX,y:125), .init(x:neckX+side*13,y:118), .white, 5)
+            }
+            stroke(.init(x:neckX,y:126), .init(x:neckX,y:142), .orange, 6)
+            shape(hx, hy, 45, 46, 15, purple)
+            shape(hx, hy-18, 47, 13, 6, .indigo)
+            if scene == .laugh {
+                for side: CGFloat in [-1, 1] {
+                    shape(hx+side*18, hy+10, 17+chuckle, 16, 8, purple)
+                    shape(hx+side*9, hy-3, 10, 2, 1, ink)
+                }
+                caption("﹏", hx, hy+6, 13)
+            } else { face(hx, hy-3, grin: celebrating) }
 
-            // The yellow radio turns around, then reaches down the right edge.
-            let lift = secret ? ease(1.7,2.1) - ease(4.35,4.53) : 0
-            let by = ground - 28 - 13*lift + (hit ? 5 : 0)
-            let reach = secret ? ease(2.55,4.28) - ease(4.4,4.78) : 0
+            // Pivot around the feet, squash on contact and spring back.
+            let turn = secret ? ease(2.55,2.95) - ease(5.48,5.86) : 0
+            let lift = secret ? ease(1.78,2.06) - ease(5.25,5.4) : 0
+            let press = secret ? ease(5.25,5.34) - ease(5.47,5.68) : 0
+            let spring = secret ? ease(5.47,5.68) - ease(5.68,5.96) : 0
+            let height = 49 - 24*press + 10*spring
+            let bottom = ground - 3 - 14*lift - jump - 6*spring
+            let by = bottom - height/2
+            let reach = secret ? ease(2.95,4.75) - ease(5.32,5.78) : 0
+            legs(boxX, ground-jump)
             if reach > 0 {
-                let x = boxX+22 + (w-boxX-41)*min(1,reach*1.8)
-                let y = by + (codeY-by)*reach
-                stroke(.init(x:boxX+20,y:by), .init(x:x,y:y), .orange, 5,
-                       via:.init(x:x,y:by-10))
-                shape(x,y,16,13,6,gold)
-                shape(x-9,y-4,18,5,2,gold)
+                // Stop just short of the trailing 54-point visibility control.
+                let x = boxX+20 + (w-boxX-45)*min(1,reach*1.7)
+                let y = by + (codeY-21-by)*reach
+                stroke(.init(x:boxX+16,y:by), .init(x:x,y:y), .orange, 5,
+                       via:.init(x:x+16,y:by-17))
+                shape(x,y,13,13,6,gold)
+                shape(x-4,y+7,5,17,2,gold)
             }
-            shape(boxX, by-24, 31, 9, 4, ink)
-            shape(boxX, by, 53, 49, 8, gold)
-            if laugh {
-                c.draw(Text("×  ◎").bold().foregroundColor(ink), at:.init(x:boxX,y:by-5))
-                shape(boxX,by+11,24,7,3,.white)
-            } else if secret && t > 2.45 && !hit {
-                for i in -2...2 { shape(boxX+CGFloat(i)*7,by,3,20,1,ink.opacity(0.35)) }
-            } else { face(boxX,by-4,grin:lift > 0.5) }
+            c.translateBy(x: boxX, y: by)
+            c.scaleBy(x: 1 - 0.84*sin(turn * .pi) + 0.28*press, y: height/49)
+            shape(0,-24,31,10,5,ink)
+            shape(0,0,51,49,7,gold)
+            shape(0,20,49,6,3,.orange)
+            if turn > 0.5 {
+                shape(0,-13,23,6,3,.white.opacity(0.45))
+                for i in -2...2 { shape(CGFloat(i)*7,5,3,16,1,ink.opacity(0.4)) }
+            } else if scene == .laugh || scene == .rebound {
+                shape(4,-25,20,13,6,.orange)
+                caption("×",4,-25,13)
+                caption("＞  🌀",0,-5,15)
+                shape(0,11,30,10,4,ink)
+                for i in -2...2 { shape(CGFloat(i)*5,11,4,6,1,.white) }
+            } else {
+                face(0,-5,grin:lift > 0.5 || celebrating)
+                if !celebrating {
+                    for side: CGFloat in [-1,1] {
+                        let y: CGFloat = lift > 0.5 ? -9 : -8
+                        shape(side*8,y-5,18,12,2,gold)
+                        stroke(.init(x:side*2,y:y+2),.init(x:side*15,y:y-lift*4),ink,2)
+                    }
+                    if lift < 0.5 { shape(0,8,17,9,3,gold); shape(0,8,12,2,1,ink) }
+                }
+            }
+            c = base
+            if scene == .laugh {
+                caption("✦",boxX-20+sin(t*5)*4,by-35,14)
+                caption("✧",boxX+19,by-33+bob,16)
+            }
 
-            let slap = secret ? ease(4.05,4.35) - ease(4.47,4.8) : 0
-            stroke(.init(x:center+91*scale,y:0), .init(x:guardX,y:57), ink.opacity(0.45), 1)
-            if slap > 0 {
-                let palm = CGPoint(x:guardX+(boxX-guardX)*slap,y:70+28*slap)
-                stroke(.init(x:guardX,y:65),palm,teal,6,via:.init(x:guardX+29,y:105))
-                shape(palm.x,palm.y,26,14,7,teal)
+            // The guard peers over the glasses, raises an open palm, then strikes.
+            let gy = 62 + bob - jump
+            let raised = secret ? ease(4.53,4.9) - ease(5.65,5.94) : 0
+            let down = secret ? ease(5.12,5.25) - ease(5.5,5.89) : 0
+            stroke(.init(x:center+94*scale,y:0), .init(x:guardX,y:gy), ink.opacity(0.45), 1)
+            shape(guardX,gy-21,10,14,5,teal)
+            shape(guardX,gy,43,43,14,teal)
+            face(guardX,gy-3,grin:raised > 0.4 || celebrating)
+            let notice = secret ? ease(3.94,4.22) - ease(5.7,6.1) : peek
+            let glassesY = gy-3 + notice*8 - raised*24
+            shape(guardX,glassesY-4,36,3,1,ink)
+            for side: CGFloat in [-1,1] {
+                let x = guardX+side*8
+                shape(x,glassesY,15,10,4,ink)
+                stroke(.init(x:x-4,y:glassesY+2),.init(x:x-1,y:glassesY-2),.white.opacity(0.6),1)
             }
-            shape(guardX,41,10,14,5,teal)
-            shape(guardX,62,44,43,14,teal)
-            face(guardX,58,shades: !hit && reach < 0.6 && peek < 0.5)
-            if hit {
-                c.draw(Text("💥").font(.title), at:.init(x:boxX-19,y:93))
-            } else if secret && t < 1.7 {
-                c.draw(Text("♫").bold().foregroundColor(ink), at:.init(x:redX,y:66+bob))
+            if raised > 0 {
+                let px = guardX+28*raised + (boxX-guardX-28)*down
+                let py = gy+8-38*raised + (bottom-height-gy+30)*down
+                stroke(.init(x:guardX+14,y:gy+7), .init(x:px,y:py), teal, 5,
+                       via:.init(x:guardX+39,y:gy+10+55*down))
+                c.translateBy(x:px,y:py)
+                c.rotate(by:.degrees(-90*Double(down)))
+                shape(0,0,19,17,7,teal)
+                for i in -2...2 {
+                    let finger = CGFloat(i)
+                    shape(finger*4,-8,3.5,17-abs(finger)*3,2,teal)
+                }
+                c = base
+            }
+            if hit { caption("💥",boxX-23,by-17,35) }
+            if celebrating {
+                for i in 0..<14 {
+                    let x = CGFloat(i)*w/14 + 5
+                    let y = (CGFloat(i*37)+t*120).truncatingRemainder(dividingBy: 148)
+                    shape(x,y,4,7,2,[purple,gold,teal,Color.brand][i%4])
+                }
             }
         }
     }

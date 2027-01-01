@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import MediaPlayer
 import TingyuCore
 import UIKit
@@ -25,6 +26,7 @@ import UIKit
     }()
     private var activationPending = false
     private var timer: Timer?
+    private var loginObservation: AnyCancellable?
     private let access: Access
     /// 已写入锁屏 / 灵动岛的封面属于哪首歌，切歌后旧封面异步回来不能覆盖新歌。
     private var artworkTrackID: String?
@@ -155,7 +157,7 @@ import UIKit
     }
 
     private func startPlayback(_ track: Track, url: URL) {
-        guard activateAudioSession() else { return }
+        guard access.loggedIn, activateAudioSession() else { return }
         let item = AVPlayerItem(url: url)
         av.replaceCurrentItem(with: item)
         playing = true
@@ -175,6 +177,16 @@ import UIKit
     init(access: Access) {
         self.access = access
         super.init()
+        loginObservation = access.$loggedIn.sink { [weak self] loggedIn in
+            guard !loggedIn, let self else { return }
+            self.timer?.invalidate()
+            self.resumeAfterInterruption = false
+            self.av.pause()
+            self.av.replaceCurrentItem(with: nil)
+            self.playing = false
+            self.queue = []
+            self.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+        }
         observeDiagnostics()
         NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in

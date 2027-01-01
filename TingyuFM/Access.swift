@@ -175,7 +175,22 @@ enum SecureStore {
         } catch { message = error.localizedDescription }
     }
 
+    func checkExpiry() {
+        if loggedIn && expiresAt <= Date().timeIntervalSince1970 * 1000 { logout() }
+    }
+
+    func waitForExpiry() async {
+        while loggedIn && !Task.isCancelled {
+            let seconds = expiresAt / 1000 - Date().timeIntervalSince1970
+            if seconds <= 0 { checkExpiry(); return }
+            do { try await Task.sleep(for: .seconds(min(seconds, 3600))) }
+            catch { return }
+        }
+    }
+
     func logout() {
+        challenge = ""
+        message = ""
         token = ""; expiresAt = 0; loggedIn = false
         // 开通记录留给原账号，下次同邮箱登录恢复；退出/换账号期间不显示不能用。
         downloadActive = false
