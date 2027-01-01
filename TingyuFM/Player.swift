@@ -7,7 +7,11 @@ import UIKit
 @MainActor final class Player: NSObject, ObservableObject, MPNowPlayingSessionDelegate {
     @Published var queue: [Track] = []
     @Published var index = 0
+    /// 界面上的播放意图：加载中为 true 表示加载完就播，此时点暂停会改掉意图，
+    /// 加载完成不会再强制播放。真正出声与否看 loading 是否结束。
     @Published var playing = false
+    /// 正在取链接或等 AVPlayerItem 就绪。
+    @Published var loading = false
     @Published var time: Double = 0
     @Published var duration: Double = 0
     @Published var lyrics: [LyricLine] = []
@@ -32,10 +36,30 @@ import UIKit
     private var artworkTrackID: String?
     private var artworkLoadingTrackID: String?
     private var resumeAfterInterruption = false
+    private var interrupted = false
     private var statusObservation: NSKeyValueObservation?
     /// 刚 seek 的目标时间与时刻：seek 落地前定时器读到的还是旧进度，
     /// 不挡一下歌词高亮和自动滚动会先跳回去再跳回来。
     private var seekTarget: (time: Double, at: Date)?
+
+    /// 播放代际：每次切歌 / 停止 / 退出登录都加一。异步取链接、歌词、封面、
+    /// 失败回调回来时先对代际，旧请求晚返回（包括 A→B→A 这种同 id 的）
+    /// 不能覆盖新歌的状态，更不能把新歌误报失败或误暂停。
+    private var generation = 0
+    private var loadTask: Task<Void, Never>?
+    private var stallTask: Task<Void, Never>?
+    private var stallGeneration = -1
+    /// 用户想要的播放状态，与 loading 分开记：加载中暂停只改这里，
+    /// 加载完成按这里决定播还是停在暂停。
+    private var wantPlay = false
+    /// 连续失败计数：失败自动下一首，但连着失败到上限就停下报错，
+    /// 免得断网时把整个队列一路跳完。手动切歌或真播出声后清零。
+    private var consecutiveFailures = 0
+    private static let maxConsecutiveFailures = 3
+    private var failureHandledGeneration = -1
+    private var progressResetGeneration = -1
+    private var itemStatusObservation: NSKeyValueObservation?
+    private var itemObservers: [NSObjectProtocol] = []
 
     private static let diagnosticClock: DateFormatter = {
         let formatter = DateFormatter()
@@ -48,6 +72,8 @@ import UIKit
 
     deinit {
         for observer in diagnosticObservers { NotificationCenter.default.removeObserver(observer) }
+        for observer in itemObservers { NotificationCenter.default.removeObserver(observer) }
+        itemStatusObservation?.invalidate()
     }
 
     nonisolated func nowPlayingSessionDidChangeActive(_ session: MPNowPlayingSession) {
@@ -123,7 +149,9 @@ import UIKit
         } catch {
             record("音频激活失败 code=\((error as NSError).code)")
             av.pause()
+            wantPlay = false
             playing = false
+            loading = false
             self.error = "无法激活音频会话：\(error.localizedDescription)"
             refreshNowPlaying()
             return false
@@ -132,6 +160,7 @@ import UIKit
 
     private func claimNowPlaying(retry: Bool = true) {
         guard playing, av.currentItem != nil, !activationPending else { return }
+        let gen = generation
         refreshNowPlaying()
         record(retry ? "检查播放会话" : "重试播放会话")
         guard !session.isActive else { return }
@@ -141,13 +170,14 @@ import UIKit
                 guard let self else { return }
                 self.activationPending = false
                 self.record(success ? "激活回调成功" : "激活回调失败")
-                guard self.playing else { return }
+                guard self.playing, self.generation == gen else { return }
                 if success {
                     self.refreshNowPlaying()
                 } else if retry, self.av.timeControlStatus == .playing {
                     // 缓冲结束可能早于激活回调。仅在仍播放时补试一次。
                     try? await Task.sleep(for: .milliseconds(500))
-                    guard self.av.timeControlStatus == .playing else { return }
+                    guard self.generation == gen, self.playing,
+                          self.av.timeControlStatus == .playing else { return }
                     self.claimNowPlaying(retry: false)
                 } else if !success {
                     NSLog("荔枝音乐：系统未激活 Now Playing 会话")
@@ -156,22 +186,232 @@ import UIKit
         }
     }
 
-    private func startPlayback(_ track: Track, url: URL) {
-        guard access.loggedIn, activateAudioSession() else { return }
+    // MARK: - 单曲 item 的监听（失败 / 停滞 / 播完）
+
+    private func removeItemObservers() {
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+        for observer in itemObservers { NotificationCenter.default.removeObserver(observer) }
+        itemObservers = []
+    }
+
+    private func installItemObservers(_ item: AVPlayerItem, track: Track, generation gen: Int) {
+        removeItemObservers()
+        itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observed, _ in
+            let status = observed.status
+            let failure = observed.error
+            Task { @MainActor in
+                guard let self, self.generation == gen,
+                      self.av.currentItem === observed else { return }
+                switch status {
+                case .readyToPlay:
+                    self.loading = false
+                    if self.wantPlay, !self.interrupted { self.playing = true }
+                    self.refreshNowPlaying()
+                case .failed:
+                    self.handleFailure(generation: gen, track: track,
+                                       message: failure?.localizedDescription ?? "播放失败")
+                default:
+                    break
+                }
+            }
+        }
+        let center = NotificationCenter.default
+        itemObservers.append(center.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
+            let failure = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor in
+                guard let self, self.generation == gen,
+                      self.av.currentItem === item else { return }
+                self.handleFailure(generation: gen, track: track,
+                                   message: failure?.localizedDescription
+                                       ?? item.error?.localizedDescription ?? "播放失败")
+            }
+        })
+        itemObservers.append(center.addObserver(
+            forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen,
+                      self.av.currentItem === item else { return }
+                self.scheduleStallCheck(track: track, item: item, generation: gen)
+            }
+        })
+        itemObservers.append(center.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.generation == gen,
+                      self.av.currentItem === item else { return }
+                self.handlePlayedToEnd(generation: gen)
+            }
+        })
+    }
+
+    /// 缓冲停滞先给 8 秒自愈：期间进度真往前走了或用户暂停了就不算失败；
+    /// 8 秒后还没出声才报错并自动下一首，免得一次抖动就跳歌。
+    private func scheduleStallCheck(track: Track, item: AVPlayerItem, generation gen: Int) {
+        guard wantPlay, !interrupted, stallGeneration != gen else { return }
+        stallGeneration = gen
+        let startTime = av.currentTime().seconds
+        stallTask?.cancel()
+        stallTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            guard !Task.isCancelled, let self else { return }
+            if self.stallGeneration == gen { self.stallGeneration = -1 }
+            guard self.generation == gen, self.av.currentItem === item,
+                  self.wantPlay, !self.interrupted else { return }
+            let now = self.av.currentTime().seconds
+            let advanced = (now.isFinite && startTime.isFinite) ? now - startTime : 0
+            guard self.av.timeControlStatus != .playing, advanced < 1 else { return }
+            self.handleFailure(generation: gen, track: track,
+                               message: "缓冲停滞，网络可能不稳定")
+        }
+    }
+
+    /// 加载失败 / item 失败 / 停滞统一走这里：先把实际音频停干净，
+    /// 界面与声音一致；想播且还有下一首且没连着失败到上限就自动下一首，
+    /// 失败原因留在 error 里带到下一首，播出声后清掉。
+    private func handleFailure(generation gen: Int, track: Track, message: String) {
+        guard gen == generation, failureHandledGeneration != gen else { return }
+        failureHandledGeneration = gen
+        stallTask?.cancel()
+        stallGeneration = -1
+        consecutiveFailures += 1
+        loading = false
+        removeItemObservers()
+        av.pause()
+        av.replaceCurrentItem(with: nil)
+        time = 0
+        duration = 0
+        seekTarget = nil
+        record("播放失败：\(track.title)")
+        if wantPlay, !interrupted,
+           consecutiveFailures < Self.maxConsecutiveFailures,
+           index + 1 < queue.count {
+            index += 1
+            beginLoad(notice: "《\(track.title)》播放失败，已自动下一首：\(message)")
+            return
+        }
+        wantPlay = false
+        playing = false
+        resumeAfterInterruption = false
+        if consecutiveFailures >= Self.maxConsecutiveFailures, index + 1 < queue.count {
+            error = "《\(track.title)》播放失败：\(message)（已连续失败 \(consecutiveFailures) 首，已停止自动跳歌）"
+        } else {
+            error = "《\(track.title)》播放失败：\(message)"
+        }
+        refreshNowPlaying()
+    }
+
+    private func handlePlayedToEnd(generation gen: Int) {
+        guard gen == generation, current != nil else { return }
+        if repeatOne {
+            seek(0)
+            wantPlay = true
+            resumePlayback()
+        } else if index + 1 < queue.count {
+            wantPlay = true
+            index += 1
+            beginLoad()
+        } else {
+            wantPlay = false
+            playing = false
+            loading = false
+            av.pause()
+            refreshNowPlaying()
+        }
+    }
+
+    /// 彻底停：旧音频、加载任务、锁屏信息一起清，界面不再挂着已停的歌。
+    private func stopPlayback() {
+        generation += 1
+        loadTask?.cancel()
+        loadTask = nil
+        stallTask?.cancel()
+        stallGeneration = -1
+        removeItemObservers()
+        av.pause()
+        av.replaceCurrentItem(with: nil)
+        wantPlay = false
+        playing = false
+        loading = false
+        resumeAfterInterruption = false
+        time = 0
+        duration = 0
+        lyrics = []
+        error = ""
+        isLocal = false
+        seekTarget = nil
+        artworkTrackID = nil
+        artworkLoadingTrackID = nil
+        session.nowPlayingInfoCenter.nowPlayingInfo = nil
+    }
+
+    private func startPlayback(_ track: Track, url: URL, generation gen: Int) {
+        guard gen == generation, current?.id == track.id else { return }
+        guard access.loggedIn else {
+            loading = false
+            wantPlay = false
+            playing = false
+            error = "请先登录"
+            refreshNowPlaying()
+            return
+        }
+        guard activateAudioSession() else { return }
         let item = AVPlayerItem(url: url)
+        installItemObservers(item, track: track, generation: gen)
         av.replaceCurrentItem(with: item)
-        playing = true
         updateNowPlaying(track)
-        av.play()
-        claimNowPlaying()
+        if wantPlay, !interrupted {
+            playing = true
+            av.play()
+            claimNowPlaying()
+        } else {
+            // 加载中用户已暂停（或正被来电等打断）：item 就位但不出声，
+            // 界面停在暂停，用户再点播放才播。
+            playing = false
+            av.pause()
+            refreshNowPlaying()
+        }
     }
 
     private func resumePlayback() {
-        guard av.currentItem != nil, activateAudioSession() else { return }
+        guard current != nil, av.currentItem != nil else { return }
+        wantPlay = true
+        if interrupted {
+            playing = false
+            refreshNowPlaying()
+            return
+        }
+        guard activateAudioSession() else { return }
         playing = true
         refreshNowPlaying()
         av.play()
         claimNowPlaying()
+    }
+
+    private func pausePlayback() {
+        wantPlay = false
+        resumeAfterInterruption = false
+        av.pause()
+        playing = false
+        refreshNowPlaying()
+    }
+
+    private func playPlayback() {
+        guard current != nil else { stopPlayback(); return }
+        wantPlay = true
+        if loading {
+            playing = !interrupted
+            refreshNowPlaying()
+            return
+        }
+        if av.currentItem == nil {
+            // 上一首加载失败后 item 已清掉：点播放就是重试当前这首。
+            consecutiveFailures = 0
+            beginLoad()
+        } else {
+            resumePlayback()
+        }
     }
 
     init(access: Access) {
@@ -179,13 +419,12 @@ import UIKit
         super.init()
         loginObservation = access.$loggedIn.sink { [weak self] loggedIn in
             guard !loggedIn, let self else { return }
-            self.timer?.invalidate()
-            self.resumeAfterInterruption = false
-            self.av.pause()
-            self.av.replaceCurrentItem(with: nil)
-            self.playing = false
+            // 退出 / 登录被撤销：队列、音频、锁屏一起停，代际加一让
+            // 在途的取链接请求回来也作废。定时器留着，重新登录还能用。
             self.queue = []
-            self.session.nowPlayingInfoCenter.nowPlayingInfo = nil
+            self.index = 0
+            self.consecutiveFailures = 0
+            self.stopPlayback()
         }
         observeDiagnostics()
         NotificationCenter.default.addObserver(
@@ -196,14 +435,25 @@ import UIKit
                       let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
                 self.record(type == .began ? "音频中断开始" : "音频中断结束")
                 if type == .began {
-                    self.resumeAfterInterruption = self.playing
+                    self.resumeAfterInterruption = self.wantPlay
+                    self.interrupted = true
                     self.playing = false
                     self.refreshNowPlaying()
                 } else if type == .ended {
+                    self.interrupted = false
                     let options = AVAudioSession.InterruptionOptions(
                         rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
                     if self.resumeAfterInterruption, options.contains(.shouldResume) {
-                        self.resumePlayback()
+                        self.wantPlay = true
+                        if self.loading {
+                            self.playing = true
+                            self.refreshNowPlaying()
+                        } else if self.av.currentItem != nil {
+                            self.resumePlayback()
+                        }
+                    } else {
+                        self.playing = false
+                        self.refreshNowPlaying()
                     }
                     self.resumeAfterInterruption = false
                 }
@@ -214,7 +464,18 @@ import UIKit
             Task { @MainActor in
                 guard let self, self.current != nil else { return }
                 self.record("系统媒体服务重置")
-                if self.playing { self.resumePlayback() } else { self.refreshNowPlaying() }
+                // 媒体服务重置后旧 item 不可信：想播就重新加载当前这首，
+                // 不想播就清掉 item，免得界面挂着一首实际放不出的歌。
+                if self.wantPlay {
+                    self.beginLoad()
+                } else {
+                    self.removeItemObservers()
+                    self.av.pause()
+                    self.av.replaceCurrentItem(with: nil)
+                    self.loading = false
+                    self.playing = false
+                    self.refreshNowPlaying()
+                }
             }
         }
         // 回到前台且正在播时重新声明一次，免得岛还挂在别的 App 名下。
@@ -226,32 +487,27 @@ import UIKit
                 self.claimNowPlaying()
             }
         }
-        NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                if self.repeatOne { self.seek(0); self.resumePlayback() }
-                else { self.next() }
-            }
-        }
         // 缓冲结束后再次检查系统是否已激活会话。
         statusObservation = av.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             let started = player.timeControlStatus == .playing
             Task { @MainActor in
                 self?.record("播放状态变化")
-                guard started else { return }
-                guard let self, self.playing, self.av.timeControlStatus == .playing else { return }
+                guard started, let self else { return }
+                self.loading = false
+                if self.wantPlay, !self.interrupted { self.playing = true }
+                guard self.playing, self.av.timeControlStatus == .playing else { return }
                 self.claimNowPlaying()
             }
         }
         let center = session.remoteCommandCenter
         center.playCommand.isEnabled = true
         center.playCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.record("收到遥控：播放"); self?.resumePlayback() }
+            Task { @MainActor in self?.record("收到遥控：播放"); self?.playPlayback() }
             return .success
         }
         center.pauseCommand.isEnabled = true
         center.pauseCommand.addTarget { [weak self] _ in
-            Task { @MainActor in self?.record("收到遥控：暂停"); self?.av.pause(); self?.playing = false; self?.refreshNowPlaying() }
+            Task { @MainActor in self?.record("收到遥控：暂停"); self?.pausePlayback() }
             return .success
         }
         center.togglePlayPauseCommand.isEnabled = true
@@ -272,6 +528,11 @@ import UIKit
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                guard self.av.currentItem != nil else {
+                    if self.time != 0 { self.time = 0 }
+                    if self.duration != 0 { self.duration = 0 }
+                    return
+                }
                 let now = self.av.currentTime().seconds.isFinite ? self.av.currentTime().seconds : 0
                 if let target = self.seekTarget {
                     // seek 还没落地（读数离目标还远且刚发不久）先别覆盖，
@@ -284,6 +545,13 @@ import UIKit
                     }
                 } else {
                     self.time = now
+                }
+                // 真播出声几秒才算这首成功：连续失败清零，
+                // 自动跳歌时留下的失败提示也这时清掉。
+                if self.playing, now >= 3, self.progressResetGeneration != self.generation {
+                    self.progressResetGeneration = self.generation
+                    self.consecutiveFailures = 0
+                    if self.error.contains("已自动下一首") { self.error = "" }
                 }
                 let total = self.av.currentItem?.duration.seconds ?? 0
                 let known = total.isFinite ? total : 0
@@ -299,61 +567,131 @@ import UIKit
     }
 
     func play(queue: [Track], index: Int) {
-        self.queue = queue; self.index = index
-        Task { await load() }
+        guard queue.indices.contains(index) else {
+            // 空队列 / 序号越界：停掉旧音频并清锁屏，播放条随 current 为空消失，
+            // 不能界面没歌了声音还在放。
+            self.queue = queue
+            self.index = queue.isEmpty ? 0 : index
+            consecutiveFailures = 0
+            stopPlayback()
+            return
+        }
+        self.queue = queue
+        self.index = index
+        consecutiveFailures = 0
+        wantPlay = true
+        beginLoad()
     }
 
-    private func load() async {
-        guard let track = current else { return }
-        error = ""; lyrics = []; time = 0; duration = 0; seekTarget = nil
+    private func beginLoad(notice: String? = nil) {
+        generation += 1
+        let gen = generation
+        loadTask?.cancel()
+        stallTask?.cancel()
+        stallGeneration = -1
+        loadTask = Task { [weak self] in
+            await self?.load(generation: gen, notice: notice)
+        }
+    }
+
+    private func load(generation gen: Int, notice: String?) async {
+        guard gen == generation, let track = current else { return }
+        // 切歌先停旧声：新歌加载失败时不能旧歌还在响、界面却显示新歌。
+        removeItemObservers()
+        av.pause()
+        av.replaceCurrentItem(with: nil)
+        loading = true
+        playing = wantPlay && !interrupted
+        error = notice ?? ""
+        lyrics = []
+        time = 0
+        duration = 0
+        seekTarget = nil
+        isLocal = false
+        updateNowPlaying(track)
         do {
             // 已下载到本地的歌直接放本地文件：离线可听，也不走网络授权。
             if let local = LocalLibrary.localURL(for: track) {
+                guard gen == generation else { return }
                 isLocal = true
-                startPlayback(track, url: local)
-                await loadLyrics(track)
+                startPlayback(track, url: local, generation: gen)
+                await loadLyrics(track, generation: gen)
                 return
             }
-            isLocal = false
             let url = try await access.audioURL(for: track)
-            guard current?.id == track.id else { return }
-            startPlayback(track, url: url)
-            await loadLyrics(track)
-        } catch { self.error = error.localizedDescription; playing = false }
+            guard gen == generation, current?.id == track.id else { return }
+            startPlayback(track, url: url, generation: gen)
+            await loadLyrics(track, generation: gen)
+        } catch {
+            guard gen == generation else { return }
+            if error is CancellationError { return }
+            handleFailure(generation: gen, track: track,
+                          message: error.localizedDescription)
+        }
     }
 
-    private func loadLyrics(_ track: Track) async {
+    private func loadLyrics(_ track: Track, generation gen: Int) async {
         // 先读本地存好的歌词：下载过的歌离线也有歌词，不用等网络。
         if let cached = LyricsStore.cachedText(for: track) {
-            guard current?.id == track.id else { return }
+            guard gen == generation, current?.id == track.id else { return }
             lyrics = LRC.parse(cached)
             return
         }
         // 本地没有才联网拉，拉到顺手存本地，下次离线就能用。
         guard let text = await LyricsStore.fetchAndCache(track) else { return }
-        guard current?.id == track.id else { return }
+        guard gen == generation, current?.id == track.id else { return }
         lyrics = LRC.parse(text)
     }
 
     func toggle() {
-        if playing {
-            av.pause(); playing = false; refreshNowPlaying()
+        guard current != nil else { stopPlayback(); return }
+        if loading {
+            // 加载中点按只改意图：暂停了加载完也不播，再点才播。
+            if wantPlay { pausePlayback() } else { playPlayback() }
+        } else if playing {
+            pausePlayback()
         } else {
-            resumePlayback()
+            playPlayback()
         }
     }
+
     func next() {
+        guard current != nil else { stopPlayback(); return }
+        consecutiveFailures = 0
         guard index + 1 < queue.count else {
-            playing = false; av.pause(); refreshNowPlaying(); return
+            // 已是最后一首：作废在途加载，停在当前这首的暂停状态。
+            generation += 1
+            loadTask?.cancel()
+            stallTask?.cancel()
+            stallGeneration = -1
+            wantPlay = false
+            playing = false
+            loading = false
+            av.pause()
+            refreshNowPlaying()
+            return
         }
-        index += 1; Task { await load() }
+        index += 1
+        wantPlay = true
+        beginLoad()
     }
-    func previous() { guard index > 0 else { return }; index -= 1; Task { await load() } }
+
+    func previous() {
+        guard current != nil else { stopPlayback(); return }
+        consecutiveFailures = 0
+        guard index > 0 else { seek(0); return }
+        index -= 1
+        wantPlay = true
+        beginLoad()
+    }
+
     func seek(_ value: Double) {
-        seekTarget = (value, Date())
-        av.seek(to: CMTime(seconds: value, preferredTimescale: 600),
+        guard current != nil, av.currentItem != nil else { return }
+        let target = duration > 0 ? min(max(value, 0), duration) : max(value, 0)
+        seekTarget = (target, Date())
+        av.seek(to: CMTime(seconds: target, preferredTimescale: 600),
                 toleranceBefore: .zero, toleranceAfter: .zero)
-        time = value
+        time = target
         refreshNowPlaying()
     }
 
@@ -361,7 +699,13 @@ import UIKit
     /// 点歌词就是想听那一句，不用再按一次播放。
     func seekToLyric(_ line: LyricLine) {
         seek(line.time)
-        if !playing { resumePlayback() }
+        wantPlay = true
+        if loading {
+            playing = !interrupted
+            refreshNowPlaying()
+        } else if !playing {
+            playPlayback()
+        }
     }
 
     /// 歌曲 id 的稳定哈希（FNV-1a），给系统认曲目用。
@@ -378,6 +722,7 @@ import UIKit
     /// 灵动岛和锁屏只认 MPNowPlayingInfoCenter 里的 MPMediaItemPropertyArtwork，
     /// App 内显示的封面不会自动同步过去——之前没写这一项，所以岛上只有默认图标。
     private func updateNowPlaying(_ track: Track) {
+        let gen = generation
         artworkTrackID = nil
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
@@ -403,7 +748,7 @@ import UIKit
             }
             guard let image else { return }
             await MainActor.run {
-                guard let self, self.current?.id == track.id else { return }
+                guard let self, self.generation == gen, self.current?.id == track.id else { return }
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 var current = self.session.nowPlayingInfoCenter.nowPlayingInfo ?? [:]
                 current[MPMediaItemPropertyArtwork] = artwork
@@ -415,11 +760,15 @@ import UIKit
 
     /// 播放 / 暂停 / 拖进度 / 时长就绪时只更新进度与速率，保留已写入的封面。
     private func refreshNowPlaying() {
-        guard let track = current else { return }
+        guard let track = current else {
+            session.nowPlayingInfoCenter.nowPlayingInfo = nil
+            return
+        }
         var info = session.nowPlayingInfoCenter.nowPlayingInfo ?? [:]
         // 信息还属于上一首（或还没写过）就整份重写，顺带补封面。
-        if info[MPMediaItemPropertyTitle] as? String != track.title
-            || info[MPMediaItemPropertyAlbumTitle] as? String != track.album {
+        // 按歌曲 id 的哈希认，不按歌名+专辑认：同名同专辑的不同歌也不能串。
+        let shownID = (info[MPMediaItemPropertyPersistentID] as? NSNumber)?.uint64Value
+        if shownID != Self.persistentID(for: track) {
             updateNowPlaying(track)
             return
         }
