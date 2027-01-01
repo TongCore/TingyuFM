@@ -140,7 +140,173 @@ final class CoverStore: @unchecked Sendable {
 @main struct TingyuApp: App {
     @StateObject private var access = Access()
     var body: some Scene {
-        WindowGroup { RootView(access: access).preferredColorScheme(.light).tint(.ink) }
+        WindowGroup { SessionGate(access: access).preferredColorScheme(.light).tint(.ink) }
+    }
+}
+
+private struct SessionGate: View {
+    @ObservedObject var access: Access
+    @State private var verifying = false
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        Group {
+            if access.loggedIn && !verifying {
+                RootView(access: access)
+            } else {
+                SignInScreen(access: access, verifying: $verifying)
+            }
+        }
+        .task(id: access.loggedIn) {
+            guard access.loggedIn else { return }
+            await access.waitForExpiry()
+        }
+        .onChange(of: phase) { _, value in
+            if value == .active { access.checkExpiry() }
+        }
+    }
+}
+
+private struct SignInScreen: View {
+    @ObservedObject var access: Access
+    @State private var code = ""
+    @State private var revealCode = false
+    @State private var sending = false
+    @Binding var verifying: Bool
+    @FocusState private var loginFocus: LoginTheaterFocus?
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [.softBrand, .page, .white], startPoint: .topLeading, endPoint: .bottomTrailing)
+                .ignoresSafeArea()
+                .onTapGesture { loginFocus = nil }
+            ScrollView {
+                VStack(spacing: 22) {
+                    Label("荔枝音乐", systemImage: "waveform")
+                        .font(.title2.bold()).foregroundStyle(Color.brand)
+                    if access.loggedIn {
+                        LoginTheaterView(focus: nil, celebrating: true)
+                            .frame(height: LoginTheaterView.stageHeight)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("登录成功")
+                    } else {
+                        loginCard
+                            .disabled(sending || verifying)
+                            .shadow(color: .ink.opacity(0.06), radius: 22, y: 10)
+                    }
+                }
+                .frame(maxWidth: 440)
+                .padding(.horizontal, 18).padding(.vertical, 24)
+                .frame(maxWidth: .infinity)
+            }
+            .defaultScrollAnchor(.center)
+            .scrollDismissesKeyboard(.interactively)
+        }
+        .foregroundStyle(Color.ink)
+    }
+
+    private var greetingText: String {
+        switch Calendar.current.component(.hour, from: Date()) {
+        case 5..<12: return "上午好"
+        case 12..<18: return "下午好"
+        default: return "晚上好"
+        }
+    }
+
+    private var loginCard: some View {
+        VStack(spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(greetingText).font(.title2.bold())
+                Spacer()
+                Text("登录荔枝音乐").font(.subheadline).foregroundStyle(Color.sub)
+            }
+            VStack(spacing: LoginTheaterView.gap) {
+                Color.clear.frame(height: LoginTheaterView.stageHeight)
+                    .background(
+                        LinearGradient(colors: [.softBrand, .white], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 16)
+                    )
+                field("邮箱", text: $access.email, keyboard: .emailAddress)
+                    .textContentType(.emailAddress)
+                    .focused($loginFocus, equals: .email)
+                field("6 位授权码", text: $code, keyboard: .numberPad)
+                    .textContentType(.oneTimeCode)
+                    .focused($loginFocus, equals: .code)
+                    .overlay(alignment: .trailing) {
+                        Button(revealCode ? "隐藏" : "显示") {
+                            let editing = loginFocus == .code
+                            revealCode.toggle()
+                            if editing {
+                                Task { @MainActor in
+                                    await Task.yield()
+                                    loginFocus = .code
+                                }
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.brand)
+                        .frame(width: 54, height: 46)
+                        .accessibilityLabel(revealCode ? "隐藏授权码" : "显示授权码")
+                    }
+            }
+            .overlay { LoginTheaterView(focus: loginFocus) }
+            HStack(spacing: 10) {
+                Button {
+                    sending = true
+                    Task {
+                        await access.sendCode()
+                        sending = false
+                    }
+                } label: {
+                    Text(sending ? "发送中…" : "发送授权码").foregroundStyle(Color.brand)
+                        .frame(maxWidth: .infinity).frame(height: 48)
+                        .background(Color.softBrand, in: .capsule)
+                }
+                Button {
+                    verifying = true
+                    loginFocus = nil
+                    revealCode = false
+                    Task {
+                        await access.verify(code: code)
+                        if access.loggedIn {
+                            try? await Task.sleep(for: .milliseconds(1050))
+                        }
+                        verifying = false
+                    }
+                } label: {
+                    Text(verifying ? "登录中…" : "登录").foregroundStyle(.white)
+                        .frame(maxWidth: .infinity).frame(height: 48)
+                        .background(Color.brand, in: .capsule)
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            if !access.message.isEmpty {
+                Text(access.message).font(.caption).foregroundStyle(Color.sub)
+            }
+        }
+        .padding(18)
+        .background(Color.white, in: .rect(cornerRadius: 18))
+    }
+
+    private func field(_ prompt: String, text: Binding<String>, keyboard: UIKeyboardType) -> some View {
+        Group {
+            if keyboard == .numberPad && !revealCode {
+                SecureField(prompt, text: text)
+            } else {
+                TextField(prompt, text: text)
+            }
+        }
+            .keyboardType(keyboard)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .padding(.leading, 16).padding(.trailing, 54)
+            .frame(height: LoginTheaterView.fieldHeight)
+            .background(Color.page, in: .rect(cornerRadius: 14))
+            .overlay {
+                let active = keyboard == .emailAddress ? loginFocus == .email : loginFocus == .code
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(active ? Color.brand.opacity(0.65) : Color.line, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -1393,8 +1559,6 @@ struct LoginView: View {
     var allTracks: [Track] = []
     var openPlayer: (Int) -> Void = { _ in }
     @ObservedObject private var local = LocalLibrary.shared
-    @State private var code = ""
-    @FocusState private var loginFocus: LoginTheaterFocus?
     @State private var cacheBytes: Int64?
     @State private var clearing = false
     @State private var confirmClear = false
@@ -1428,7 +1592,6 @@ struct LoginView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         headerCard
-                        if !access.loggedIn { loginCard }
                         statsRow
                         localCard
                         downloadCard
@@ -1599,58 +1762,6 @@ struct LoginView: View {
         .background(Color.white, in: .rect(cornerRadius: 18))
     }
 
-    private var greetingText: String {
-        switch Calendar.current.component(.hour, from: Date()) {
-        case 5..<12: return "上午好"
-        case 12..<18: return "下午好"
-        default: return "晚上好"
-        }
-    }
-
-    private var loginCard: some View {
-        VStack(spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(greetingText).font(.title2.bold())
-                Spacer()
-                Text("登录荔枝音乐").font(.subheadline).foregroundStyle(Color.sub)
-            }
-            VStack(spacing: LoginTheaterView.gap) {
-                Color.clear.frame(height: LoginTheaterView.stageHeight)
-                    .background(
-                        LinearGradient(colors: [.softBrand, .white], startPoint: .topLeading, endPoint: .bottomTrailing),
-                        in: RoundedRectangle(cornerRadius: 16)
-                    )
-                field("邮箱", text: $access.email, keyboard: .emailAddress)
-                    .textContentType(.emailAddress)
-                    .focused($loginFocus, equals: .email)
-                field("6 位授权码", text: $code, keyboard: .numberPad)
-                    .textContentType(.oneTimeCode)
-                    .focused($loginFocus, equals: .code)
-            }
-            .overlay { LoginTheaterView(focus: loginFocus) }
-            HStack(spacing: 10) {
-                Button { Task { await access.sendCode() } } label: {
-                    Text("发送授权码").foregroundStyle(Color.brand)
-                        .frame(maxWidth: .infinity).frame(height: 48)
-                        .background(Color.softBrand, in: .capsule)
-                }
-                Button {
-                    Task { await access.verify(code: code) }
-                } label: {
-                    Text("登录").foregroundStyle(.white)
-                        .frame(maxWidth: .infinity).frame(height: 48)
-                        .background(Color.brand, in: .capsule)
-                }
-            }
-            .font(.subheadline.weight(.semibold))
-            if !access.message.isEmpty {
-                Text(access.message).font(.caption).foregroundStyle(Color.sub)
-            }
-        }
-        .padding(18)
-        .background(Color.white, in: .rect(cornerRadius: 18))
-    }
-
     private var settingsCard: some View {
         VStack(spacing: 0) {
             Button { confirmClear = true } label: {
@@ -1724,20 +1835,7 @@ struct LoginView: View {
         .padding(.horizontal, 16).frame(height: 54)
     }
 
-    private func field(_ prompt: String, text: Binding<String>, keyboard: UIKeyboardType) -> some View {
-        TextField(prompt, text: text)
-            .keyboardType(keyboard)
-            .textInputAutocapitalization(.never).autocorrectionDisabled()
-            .padding(.leading, 16).padding(.trailing, 54)
-            .frame(height: LoginTheaterView.fieldHeight)
-            .background(Color.page, in: .rect(cornerRadius: 14))
-            .overlay {
-                let active = keyboard == .emailAddress ? loginFocus == .email : loginFocus == .code
-                RoundedRectangle(cornerRadius: 14)
-                    .stroke(active ? Color.brand.opacity(0.65) : Color.line, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-    }
+
 }
 
 /// Open Source Licenses (English): this app is MIT licensed and uses no
