@@ -87,6 +87,53 @@ enum SecureStore {
         downloadActive = downloadBoundToLogin && !downloadToken.isEmpty
             && (downloadExpiresAt == nil || downloadExpiresAt! > Date().timeIntervalSince1970)
     }
+    /// 下载令牌按邮箱分开存，换账号各自恢复，不互相覆盖。
+    private func downloadTokenKey(_ value: String) -> String {
+        "tingyu.downloadToken." + Self.normalizedEmail(value)
+    }
+    private func downloadExpiryKey(_ value: String) -> String {
+        "tingyu.downloadExpiresAt." + Self.normalizedEmail(value)
+    }
+    /// 载入当前登录邮箱的下载令牌；旧版单槽令牌属于当前邮箱时搬过来。
+    private func loadDownloadForCurrentEmail() {
+        let current = Self.normalizedEmail(email)
+        guard loggedIn, !current.isEmpty else {
+            downloadToken = ""; recomputeDownloadActive(); return
+        }
+        var stored = SecureStore.get(downloadTokenKey(current)) ?? ""
+        var expiry = UserDefaults.standard.double(forKey: downloadExpiryKey(current))
+        if stored.isEmpty, Self.normalizedEmail(downloadEmail) == current {
+            let legacy = SecureStore.migrated("tingyu.downloadToken")
+            if !legacy.isEmpty {
+                stored = legacy
+                expiry = UserDefaults.standard.double(forKey: "tingyu.downloadExpiresAt")
+                SecureStore.set(stored, forKey: downloadTokenKey(current))
+                UserDefaults.standard.set(expiry, forKey: downloadExpiryKey(current))
+            }
+        }
+        downloadToken = stored
+        downloadEmail = stored.isEmpty ? downloadEmail : current
+        downloadExpiresAt = expiry > 0 ? expiry : nil
+        recomputeDownloadActive()
+    }
+    private func saveDownloadToken() {
+        let current = Self.normalizedEmail(downloadEmail)
+        guard !current.isEmpty else { return }
+        SecureStore.set(downloadToken, forKey: downloadTokenKey(current))
+        UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
+        UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: downloadExpiryKey(current))
+        UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
+    }
+    private func clearDownloadToken() {
+        let current = Self.normalizedEmail(email)
+        if !current.isEmpty {
+            SecureStore.remove(downloadTokenKey(current))
+            UserDefaults.standard.removeObject(forKey: downloadExpiryKey(current))
+        }
+        downloadToken = ""
+        downloadExpiresAt = nil
+        downloadActive = false
+    }
     private func requireBoundEmail(_ input: String) throws -> String {
         guard loggedIn else {
             throw NSError(domain: "Tingyu", code: 7,
@@ -124,7 +171,7 @@ enum SecureStore {
 
     init() {
         loggedIn = !token.isEmpty && expiresAt > Date().timeIntervalSince1970 * 1000
-        recomputeDownloadActive()
+        loadDownloadForCurrentEmail()
     }
 
     private func call(_ action: String, _ body: [String: String] = [:], base: String? = nil) async throws -> [String: Any] {
@@ -178,7 +225,9 @@ enum SecureStore {
             // 待付订单是别人的邮箱下的，换账号后清掉，别把开通领到这台机上。
             if !payOrderEmail.isEmpty,
                Self.normalizedEmail(payOrderEmail) != email { clearPayOrder() }
-            recomputeDownloadActive()
+            loadDownloadForCurrentEmail()
+            // 服务器有开通记录就自动恢复，不用再输开通码。
+            Task { await restoreDownload() }
             message = loggedIn ? "登录成功" : "登录失败"
         } catch { message = error.localizedDescription }
     }
@@ -243,30 +292,71 @@ enum SecureStore {
         downloadEmail = Self.normalizedEmail(json["email"] as? String ?? boundEmail)
         downloadExpiresAt = json["expiresAt"] as? Double
         recomputeDownloadActive()
-        SecureStore.set(downloadToken, forKey: "tingyu.downloadToken")
-        UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
-        UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
+        saveDownloadToken()
     }
 
-    /// 向服务器确认下载还开着（停用/过期后本地立刻失效）。
-    func refreshDownloadStatus() async {
-        guard downloadBoundToLogin, !downloadToken.isEmpty else { downloadActive = false; return }
-        var request = URLRequest(url: URL(string: downloadBase + "/status")!)
-        request.setValue("Bearer " + downloadToken, forHTTPHeaderField: "Authorization")
+    /// 登录恢复开通：凭登录令牌让服务器核对邮箱，有开通记录就发下载令牌。
+    /// 网络失败保留本地状态；服务器明确说没开通才清本地令牌。
+    func restoreDownload() async {
+        guard loggedIn, !token.isEmpty else { return }
+        var request = URLRequest(url: URL(string: downloadBase + "/restore")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        request.httpBody = Data("{}".utf8)
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        else {
+        else { return }
+        let serverEmail = Self.normalizedEmail(json["email"] as? String ?? "")
+        guard serverEmail == Self.normalizedEmail(email) else { return }
+        if json["active"] as? Bool == true, let newToken = json["token"] as? String {
+            downloadToken = newToken
+            downloadEmail = serverEmail
+            downloadExpiresAt = json["expiresAt"] as? Double
+            saveDownloadToken()
+            recomputeDownloadActive()
+        } else if json["active"] as? Bool == false {
+            clearDownloadToken()
+        }
+    }
+
+    /// 向服务器确认下载还开着（停用/过期后本地立刻失效）。
+    /// 网络失败保留本地状态，不误报未开通；令牌失效时走登录恢复重新领。
+    func refreshDownloadStatus() async {
+        loadDownloadForCurrentEmail()
+        guard downloadBoundToLogin, !downloadToken.isEmpty else {
             downloadActive = false
+            await restoreDownload()
+            return
+        }
+        var request = URLRequest(url: URL(string: downloadBase + "/status")!)
+        request.timeoutInterval = 10
+        request.setValue("Bearer " + downloadToken, forHTTPHeaderField: "Authorization")
+        let result = try? await URLSession.shared.data(for: request)
+        guard let (data, response) = result else {
+            recomputeDownloadActive()
+            return
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 {
+            clearDownloadToken()
+            await restoreDownload()
+            return
+        }
+        guard status == 200,
+              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        else {
+            recomputeDownloadActive()
             return
         }
         let serverEmail = Self.normalizedEmail(json["email"] as? String ?? downloadEmail)
         guard serverEmail == Self.normalizedEmail(email) else { downloadActive = false; return }
         downloadEmail = serverEmail
         downloadExpiresAt = json["expiresAt"] as? Double
+        saveDownloadToken()
         recomputeDownloadActive()
-        UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
-        UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
     }
 
 
@@ -368,9 +458,7 @@ enum SecureStore {
         downloadExpiresAt = json["expiresAt"] as? Double
         recomputeDownloadActive()
         clearPayOrder()
-        SecureStore.set(downloadToken, forKey: "tingyu.downloadToken")
-        UserDefaults.standard.set(downloadEmail, forKey: "tingyu.downloadEmail")
-        UserDefaults.standard.set(downloadExpiresAt ?? 0, forKey: "tingyu.downloadExpiresAt")
+        saveDownloadToken()
         return true
     }
 
