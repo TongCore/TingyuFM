@@ -388,6 +388,8 @@ enum SecureStore {
         var request = URLRequest(url: URL(string: downloadBase + "/pay/create")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // 下单必须登录：带登录令牌，订单邮箱以服务器核对的登录邮箱为准
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         var payload: [String: Any] = ["email": boundEmail]
         if let days { payload["days"] = days }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -415,6 +417,8 @@ enum SecureStore {
         var request = URLRequest(url: URL(string: downloadBase + "/paywatch/create")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // 下单必须登录：带登录令牌，订单邮箱以服务器核对的登录邮箱为准
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         var payload: [String: Any] = ["email": boundEmail]
         if let days { payload["days"] = days }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
