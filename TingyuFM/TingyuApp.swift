@@ -148,15 +148,19 @@ private struct SessionGate: View {
     @ObservedObject var access: Access
     @State private var verifying = false
     @Environment(\.scenePhase) private var phase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
+        ZStack {
             if access.loggedIn && !verifying {
                 RootView(access: access)
+                    .transition(.opacity)
             } else {
                 SignInScreen(access: access, verifying: $verifying)
             }
         }
+        .animation(reduceMotion || !access.loggedIn ? nil : .easeInOut(duration: 0.3),
+                   value: access.loggedIn && !verifying)
         .task(id: access.loggedIn) {
             guard access.loggedIn else { return }
             await access.waitForExpiry()
@@ -173,13 +177,25 @@ private struct SignInScreen: View {
     @State private var revealCode = false
     @State private var sending = false
     @Binding var verifying: Bool
-    @FocusState private var loginFocus: LoginTheaterFocus?
+    @FocusState private var emailFocused: Bool
+    @State private var codeFocused = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var loginFocus: LoginTheaterFocus? {
+        if codeFocused { return .code }
+        return emailFocused ? .email : nil
+    }
+
+    private func endEditing() {
+        codeFocused = false
+        emailFocused = false
+    }
 
     var body: some View {
         ZStack {
             LinearGradient(colors: [.softBrand, .page, .white], startPoint: .topLeading, endPoint: .bottomTrailing)
                 .ignoresSafeArea()
-                .onTapGesture { loginFocus = nil }
+                .onTapGesture { endEditing() }
             ScrollView {
                 VStack(spacing: 22) {
                     Label("荔枝音乐", systemImage: "waveform")
@@ -199,6 +215,7 @@ private struct SignInScreen: View {
                 .padding(.horizontal, 18).padding(.vertical, 24)
                 .frame(maxWidth: .infinity)
             }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: access.loggedIn)
             .defaultScrollAnchor(.center)
             .scrollDismissesKeyboard(.interactively)
         }
@@ -226,22 +243,19 @@ private struct SignInScreen: View {
                         LinearGradient(colors: [.softBrand, .white], startPoint: .topLeading, endPoint: .bottomTrailing),
                         in: RoundedRectangle(cornerRadius: 16)
                     )
-                field("邮箱", text: $access.email, keyboard: .emailAddress)
-                    .textContentType(.emailAddress)
-                    .focused($loginFocus, equals: .email)
-                field("6 位授权码", text: $code, keyboard: .numberPad)
-                    .textContentType(.oneTimeCode)
-                    .focused($loginFocus, equals: .code)
+                field(.email) {
+                    TextField("邮箱", text: $access.email)
+                        .keyboardType(.emailAddress)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .textContentType(.emailAddress)
+                        .focused($emailFocused)
+                }
+                field(.code) {
+                    LoginCodeField(text: $code, editing: $codeFocused, revealed: revealCode)
+                }
                     .overlay(alignment: .trailing) {
                         Button(revealCode ? "隐藏" : "显示") {
-                            let editing = loginFocus == .code
                             revealCode.toggle()
-                            if editing {
-                                Task { @MainActor in
-                                    await Task.yield()
-                                    loginFocus = .code
-                                }
-                            }
                         }
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(Color.brand)
@@ -264,7 +278,7 @@ private struct SignInScreen: View {
                 }
                 Button {
                     verifying = true
-                    loginFocus = nil
+                    endEditing()
                     revealCode = false
                     Task {
                         await access.verify(code: code)
@@ -288,25 +302,70 @@ private struct SignInScreen: View {
         .background(Color.white, in: .rect(cornerRadius: 18))
     }
 
-    private func field(_ prompt: String, text: Binding<String>, keyboard: UIKeyboardType) -> some View {
-        Group {
-            if keyboard == .numberPad && !revealCode {
-                SecureField(prompt, text: text)
-            } else {
-                TextField(prompt, text: text)
-            }
-        }
-            .keyboardType(keyboard)
-            .textInputAutocapitalization(.never).autocorrectionDisabled()
+    private func field<Content: View>(_ kind: LoginTheaterFocus, @ViewBuilder content: () -> Content) -> some View {
+        content()
             .padding(.leading, 16).padding(.trailing, 54)
             .frame(height: LoginTheaterView.fieldHeight)
             .background(Color.page, in: .rect(cornerRadius: 14))
             .overlay {
-                let active = keyboard == .emailAddress ? loginFocus == .email : loginFocus == .code
+                let active = loginFocus == kind
                 RoundedRectangle(cornerRadius: 14)
                     .stroke(active ? Color.brand.opacity(0.65) : Color.line, lineWidth: 1)
                     .allowsHitTesting(false)
             }
+    }
+}
+
+/// Keep a single first responder when the user toggles visibility.
+private struct LoginCodeField: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var editing: Bool
+    let revealed: Bool
+    @Environment(\.isEnabled) private var enabled
+
+    init(text: Binding<String>, editing: Binding<Bool>, revealed: Bool) {
+        _text = text
+        _editing = editing
+        self.revealed = revealed
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var source: LoginCodeField
+        init(_ source: LoginCodeField) { self.source = source }
+
+        func textFieldDidBeginEditing(_ field: UITextField) { source.editing = true }
+        func textFieldDidEndEditing(_ field: UITextField) { source.editing = false }
+        @objc func changed(_ field: UITextField) { source.text = field.text ?? "" }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.delegate = context.coordinator
+        field.keyboardType = .numberPad
+        field.textContentType = .oneTimeCode
+        field.placeholder = "6 位授权码"
+        field.accessibilityLabel = "6 位授权码"
+        field.font = .preferredFont(forTextStyle: .body)
+        field.adjustsFontForContentSizeCategory = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {
+        context.coordinator.source = self
+        field.isEnabled = enabled
+        if !editing && field.isFirstResponder { field.resignFirstResponder() }
+        if field.isSecureTextEntry == revealed {
+            let selection = field.selectedTextRange
+            field.isSecureTextEntry = !revealed
+            field.text = text
+            field.selectedTextRange = selection
+        } else if field.text != text {
+            field.text = text
+        }
     }
 }
 
