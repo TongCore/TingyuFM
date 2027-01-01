@@ -179,6 +179,8 @@ private struct SignInScreen: View {
     @Binding var verifying: Bool
     @FocusState private var emailFocused: Bool
     @State private var codeFocused = false
+    @State private var celebrating = false
+    @State private var codeStarted: ContinuousClock.Instant?
     @State private var sentTo: String?
     @State private var resendAfter = Date.distantPast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -186,6 +188,15 @@ private struct SignInScreen: View {
     private var loginFocus: LoginTheaterFocus? {
         if codeFocused { return .code }
         return emailFocused ? .email : nil
+    }
+
+    private var theaterMode: LoginMotion.Mode {
+        if verifying { return .finishing }
+        switch loginFocus {
+        case .email: return .email
+        case .code: return .code
+        case nil: return .idle
+        }
     }
 
     private func endEditing() {
@@ -202,8 +213,8 @@ private struct SignInScreen: View {
                 VStack(spacing: 22) {
                     Label("荔枝音乐", systemImage: "waveform")
                         .font(.title2.bold()).foregroundStyle(Color.brand)
-                    if access.loggedIn {
-                        LoginTheaterView(focus: nil, celebrating: true)
+                    if celebrating {
+                        LoginTheaterView(mode: .celebrate)
                             .frame(height: LoginTheaterView.stageHeight)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel("登录成功")
@@ -217,7 +228,10 @@ private struct SignInScreen: View {
                 .padding(.horizontal, 18).padding(.vertical, 24)
                 .frame(maxWidth: .infinity)
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: access.loggedIn)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.22), value: celebrating)
+            .onChange(of: codeFocused) { _, active in
+                codeStarted = active ? .now : nil
+            }
             .defaultScrollAnchor(.center)
             .scrollDismissesKeyboard(.interactively)
         }
@@ -251,16 +265,28 @@ private struct SignInScreen: View {
             return
         }
         let submitted = code
+        let now = ContinuousClock.now
+        let needsFinale = codeStarted.map { $0.duration(to: now) < .milliseconds(6450) } ?? false
+        let deadline = now.advanced(by: .seconds(LoginMotion.finaleDuration))
         verifying = true
         endEditing()
         revealCode = false
         Task {
             await access.verify(code: submitted)
-            if access.loggedIn {
-                try? await Task.sleep(for: .milliseconds(1050))
+            // Verification starts immediately. Network time counts toward the short finale.
+            if access.loggedIn && !reduceMotion {
+                if needsFinale { try? await ContinuousClock().sleep(until: deadline) }
+                if access.loggedIn {
+                    celebrating = true
+                    try? await Task.sleep(for: .milliseconds(700))
+                }
+            }
+            if !access.loggedIn {
+                celebrating = false
+                code = ""
+                codeFocused = true
             }
             verifying = false
-            if !access.loggedIn { codeFocused = true }
         }
     }
 
@@ -305,7 +331,7 @@ private struct SignInScreen: View {
                         .accessibilityLabel(revealCode ? "隐藏验证码" : "显示验证码")
                     }
             }
-            .overlay { LoginTheaterView(focus: loginFocus) }
+            .overlay { LoginTheaterView(mode: theaterMode) }
             .onChange(of: code) { _, value in
                 if value.count == 6 && hasChallenge { submitCode() }
             }
@@ -336,7 +362,7 @@ private struct SignInScreen: View {
                 .disabled(code.count != 6)
             }
             .font(.subheadline.weight(.semibold))
-            if !access.message.isEmpty {
+            if !access.message.isEmpty && !verifying {
                 Text(access.message).font(.caption).foregroundStyle(Color.sub)
             }
         }
