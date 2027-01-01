@@ -1,259 +1,181 @@
 import SwiftUI
 
-/// 登录页小剧场：四个小员工自绘动画，照参考视频剧情循环。
-/// 聚焦邮箱框时立牌伸脖子偷看，聚焦授权码框时色纸伸手。
 enum LoginTheaterFocus: Hashable { case email, code }
 
+/// The artwork and fields share one coordinate system. Only focus goes to the actors.
 struct LoginTheaterView: View {
-    var focus: LoginTheaterFocus?
+    let focus: LoginTheaterFocus?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var start = Date()
+    @State private var initialPeek: CGFloat = 0
 
-    private enum Scene { case greet, peek, lookLeft, reach, slap, laugh }
+    static let stageHeight: CGFloat = 160
+    static let fieldHeight: CGFloat = 50
+    static let gap: CGFloat = 10
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 16)
-            let scene = focus == .email ? Scene.peek
-                : focus == .code ? Scene.reach
-                : sceneAt(t)
-            let neck = scene == .peek ? smooth(phase(t, 2, 3.2, focus != nil)) : 0
-            let arm = scene == .reach ? smooth(phase(t, 10, 11, focus != nil)) : 0
-            stage(scene: scene, neck: neck, arm: arm)
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { clock in
+            let time = CGFloat(max(0, clock.date.timeIntervalSince(start)))
+            let pose = Pose(focus: focus, t: reduceMotion ? 6 : time, initial: initialPeek)
+            ZStack(alignment: .topLeading) {
+                Canvas { context, size in
+                    pose.draw(&context, width: size.width)
+                }
+                Text(pose.line)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.ink)
+                    .lineLimit(1).minimumScaleFactor(0.7)
+                    .padding(.horizontal, 12).padding(.vertical, 7)
+                    .background(.white, in: .capsule)
+                    .shadow(color: .black.opacity(0.08), radius: 5, y: 2)
+                    .padding(.trailing, 58).padding(.leading, 6).padding(.top, 5)
+            }
         }
-        .frame(height: 148)
+        .onChange(of: focus) { old, _ in
+            let now = Date()
+            initialPeek = Pose(focus: old, t: CGFloat(now.timeIntervalSince(start)), initial: initialPeek).peek
+            start = now
+        }
+        .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 
-    private func sceneAt(_ t: Double) -> Scene {
-        switch t {
-        case ..<2: return .greet
-        case ..<8: return .peek
-        case ..<10: return .lookLeft
-        case ..<12.5: return .reach
-        case ..<13.5: return .slap
-        default: return .laugh
+    private struct Pose {
+        let focus: LoginTheaterFocus?
+        let t: CGFloat
+        let initial: CGFloat
+
+        func ease(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+            let x = min(1, max(0, (t - a) / (b - a)))
+            return x * x * (3 - 2 * x)
         }
-    }
 
-    /// 阶段内 0→1 进度；聚焦触发时直接给满（带动画由外层 withAnimation 不适用 TimelineView，
-    /// 这里用时间取模近似，聚焦时用固定满值，切换靠场景跳变，视觉上靠脖子/手臂本身的形状）。
-    private func phase(_ t: Double, _ start: Double, _ end: Double, _ forced: Bool) -> Double {
-        if forced { return 1 }
-        return min(max((t - start) / (end - start), 0), 1)
-    }
-
-    private func smooth(_ x: Double) -> Double { x * x * (3 - 2 * x) }
-
-    private func bubbleText(_ scene: Scene) -> String {
-        switch scene {
-        case .greet: return "来了？等你好久了"
-        case .peek: return "脖子有点长，别介意，我就看一眼"
-        case .lookLeft: return "哎，左边那是什么？"
-        case .reach: return "色纸：嘘嘘，我就看一眼……"
-        case .slap: return "挂件：手往哪儿伸！"
-        case .laugh: return "吧唧：哈哈哈哈，活该！"
+        var peek: CGFloat { initial + ((focus == .email ? 1 : 0) - initial) * ease(0, 0.55) }
+        var secret: Bool { focus == .code }
+        var hit: Bool { secret && t >= 4.35 && t < 4.8 }
+        var laugh: Bool { secret && t >= 4.8 }
+        var line: String {
+            if focus == .email { return "脖子有点长，别介意，我就看一眼" }
+            if !secret { return "来了？就等你开播啦！" }
+            if laugh { return "哈哈哈哈，被逮到了！" }
+            if hit { return "手往哪儿伸！" }
+            return t < 1.7 ? "哎，左边那是什么？" : "嘘，我就看一眼……"
         }
-    }
 
-    private func stage(scene: Scene, neck: Double, arm: Double) -> some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let ground = geo.size.height - 8
-            ZStack(alignment: .topLeading) {
-                // 气泡
-                Text(bubbleText(scene))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color.ink)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Color.white, in: .capsule)
-                    .shadow(color: .black.opacity(0.06), radius: 4, y: 2)
-                    .offset(x: 2, y: 0)
+        func draw(_ c: inout GraphicsContext, width w: CGFloat) {
+            let ink = Color(red: 0.16, green: 0.13, blue: 0.21)
+            let purple = Color(red: 0.39, green: 0.28, blue: 0.88)
+            let gold = Color(red: 1, green: 0.77, blue: 0.23)
+            let teal = Color(red: 0.20, green: 0.65, blue: 0.57)
+            let scale = min(1, w / 300)
+            let center = w * 0.47
+            let bob = sin(t * 3) * 1.5
+            let left = secret ? ease(0.3, 0.8) - ease(4, 4.35) : 0
+            let ground = LoginTheaterView.stageHeight - 12
+            let emailY = LoginTheaterView.stageHeight + LoginTheaterView.gap + LoginTheaterView.fieldHeight / 2
+            let codeY = emailY + LoginTheaterView.fieldHeight + LoginTheaterView.gap
 
-                // 地面阴影
-                Ellipse().fill(Color.black.opacity(0.07))
-                    .frame(width: w * 0.72, height: 10)
-                    .position(x: w * 0.42, y: ground)
-
-                baji(scene: scene).position(x: w * 0.14, y: ground - 30)
-                lipai(scene: scene, neck: neck, width: w)
-                    .position(x: w * 0.34, y: ground - 34)
-                sezhi(scene: scene, arm: arm, width: w)
-                    .position(x: w * 0.56, y: ground - 28)
-                guanjian(scene: scene).position(x: w * 0.78, y: ground - 78)
+            func shape(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat,
+                       _ radius: CGFloat, _ color: Color) {
+                let rect = CGRect(x: x - width / 2, y: y - height / 2, width: width, height: height)
+                c.fill(Path(roundedRect: rect, cornerRadius: radius), with: .color(color))
             }
-        }
-    }
-
-    // 红圆吧唧：挑眉、金牙、细腿
-    private func baji(scene: Scene) -> some View {
-        ZStack {
-            VStack(spacing: 0) {
-                ZStack {
-                    Circle().fill(Color(red: 0.91, green: 0.32, blue: 0.22))
-                        .frame(width: 46, height: 46)
-                    HStack(spacing: 12) {
-                        eye(lookLeft: scene == .lookLeft)
-                        eye(lookLeft: scene == .lookLeft)
-                    }.offset(y: -6)
-                    // 挑眉
-                    Capsule().fill(Color.black.opacity(0.75))
-                        .frame(width: 12, height: 2.5)
-                        .rotationEffect(.degrees(-18)).offset(x: 10, y: -16)
-                    if scene == .laugh {
-                        // 大笑张嘴 + 金牙
-                        RoundedRectangle(cornerRadius: 4).fill(Color(red: 0.45, green: 0.12, blue: 0.1))
-                            .frame(width: 20, height: 11).offset(y: 10)
-                        Rectangle().fill(Color(red: 0.98, green: 0.78, blue: 0.25))
-                            .frame(width: 5, height: 6).offset(x: -5, y: 8)
+            func stroke(_ a: CGPoint, _ b: CGPoint, _ color: Color, _ size: CGFloat, via: CGPoint? = nil) {
+                var path = Path()
+                path.move(to: a)
+                if let via { path.addQuadCurve(to: b, control: via) } else { path.addLine(to: b) }
+                c.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: size, lineCap: .round))
+            }
+            func face(_ x: CGFloat, _ y: CGFloat, grin: Bool = false, shades: Bool = false) {
+                for side: CGFloat in [-1, 1] {
+                    let eye = x + side * 8
+                    if shades {
+                        shape(eye, y, 15, 10, 4, ink)
+                    } else if (laugh && grin) || t.truncatingRemainder(dividingBy: 3.7) > 3.55 {
+                        stroke(.init(x: eye-4, y: y), .init(x: eye+4, y: y), ink, 2,
+                               via: .init(x: eye, y: y-5))
                     } else {
-                        Capsule().fill(Color.black.opacity(0.7))
-                            .frame(width: 14, height: 2.5).offset(y: 10)
-                        Rectangle().fill(Color(red: 0.98, green: 0.78, blue: 0.25))
-                            .frame(width: 4, height: 5).offset(x: -4, y: 13)
+                        shape(eye, y, 14, 15, 7, .white)
+                        shape(eye + 3 - left * 6, y + peek * 3, 6, 7, 3, ink)
+                        stroke(.init(x: eye, y: y-10), .init(x: eye+side*5, y: y-12), ink, 2)
                     }
                 }
-                HStack(spacing: 14) {
-                    leg; leg
+                if hit || grin {
+                    shape(x, y+13, hit ? 11 : 26, hit ? 15 : 12, 6, ink)
+                    shape(x, y+16, 9, 5, 3, .pink)
+                    if !hit { shape(x, y+9, 21, 4, 2, .white) }
+                } else {
+                    stroke(.init(x:x-5,y:y+10), .init(x:x+5,y:y+10), ink, 2, via:.init(x:x,y:y+16))
                 }
             }
-        }
-    }
 
-    private var leg: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(Color.black.opacity(0.75)).frame(width: 2.5, height: 12)
-            Capsule().fill(Color.black.opacity(0.75)).frame(width: 10, height: 3)
-        }
-    }
-
-    private func eye(lookLeft: Bool) -> some View {
-        ZStack {
-            Circle().fill(Color.white).frame(width: 11, height: 11)
-            Circle().fill(Color.black).frame(width: 5, height: 5)
-                .offset(x: lookLeft ? -2.5 : 1.5, y: 0.5)
-        }
-    }
-
-    // 紫立牌：西装红领带 + 可弯长脖子
-    private func lipai(scene: Scene, neck: Double, width: CGFloat) -> some View {
-        let headX = CGFloat(neck) * width * 0.34
-        let headY = -52 - CGFloat(neck) * 6
-        return ZStack {
-            // 脖子弧线
-            Path { p in
-                p.move(to: CGPoint(x: 0, y: 6))
-                p.addQuadCurve(to: CGPoint(x: headX, y: headY + 14),
-                               control: CGPoint(x: headX * 0.25, y: headY - 26))
-            }
-            .stroke(Color(red: 0.36, green: 0.22, blue: 0.85),
-                    style: StrokeStyle(lineWidth: 13, lineCap: .round))
-            // 底座西装
-            Path { p in
-                p.move(to: CGPoint(x: -17, y: 34)); p.addLine(to: CGPoint(x: -8, y: 2))
-                p.addLine(to: CGPoint(x: 8, y: 2)); p.addLine(to: CGPoint(x: 17, y: 34))
-                p.closeSubpath()
-            }.fill(Color(red: 0.3, green: 0.2, blue: 0.78))
-            // 衬衫 + 红领带
-            Path { p in
-                p.move(to: CGPoint(x: -6, y: 4)); p.addLine(to: CGPoint(x: 6, y: 4))
-                p.addLine(to: CGPoint(x: 0, y: 20)); p.closeSubpath()
-            }.fill(Color.white)
-            Path { p in
-                p.move(to: CGPoint(x: -2.5, y: 5)); p.addLine(to: CGPoint(x: 2.5, y: 5))
-                p.addLine(to: CGPoint(x: 0, y: 22)); p.closeSubpath()
-            }.fill(Color.brand)
-            // 头
-            ZStack {
-                RoundedRectangle(cornerRadius: 13)
-                    .fill(Color(red: 0.36, green: 0.22, blue: 0.85))
-                    .frame(width: 34, height: 30)
-                HStack(spacing: 7) { eye(lookLeft: scene == .lookLeft); eye(lookLeft: scene == .lookLeft) }
-                    .offset(y: -3)
-                Capsule().fill(Color.black.opacity(0.6)).frame(width: 9, height: 2).offset(y: 8)
-            }
-            .offset(x: headX, y: headY)
-        }
-        .frame(width: 40, height: 76)
-    }
-
-    // 黄方色纸：疲惫眼、端杯子、可伸长手臂
-    private func sezhi(scene: Scene, arm: Double, width: CGFloat) -> some View {
-        let flat = scene == .slap
-        return ZStack {
-            // 伸长的手臂（向右下伸向授权码框方向）
-            if arm > 0.02 {
-                Path { p in
-                    p.move(to: CGPoint(x: 20, y: 6))
-                    p.addQuadCurve(to: CGPoint(x: 20 + CGFloat(arm) * width * 0.3,
-                                               y: 6 + CGFloat(arm) * 66),
-                                   control: CGPoint(x: 20 + CGFloat(arm) * width * 0.22, y: 10))
-                }
-                .stroke(Color(red: 0.85, green: 0.62, blue: 0.12),
-                        style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                Circle().fill(Color(red: 0.95, green: 0.75, blue: 0.3))
-                    .frame(width: 10, height: 10)
-                    .offset(x: 20 + CGFloat(arm) * width * 0.3, y: 6 + CGFloat(arm) * 66)
-            }
-            VStack(spacing: 0) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(Color(red: 0.96, green: 0.76, blue: 0.28))
-                        .frame(width: 46, height: flat ? 30 : 44)
-                    // 疲惫半闭眼
-                    HStack(spacing: 13) {
-                        Capsule().fill(Color.black.opacity(0.75)).frame(width: 9, height: 2.5)
-                        Capsule().fill(Color.black.opacity(0.75)).frame(width: 9, height: 2.5)
-                    }.offset(y: -6)
-                    Capsule().fill(Color.black.opacity(0.6)).frame(width: 10, height: 2.5).offset(y: 9)
-                    // 头顶几根头发
-                    HStack(spacing: 5) {
-                        ForEach(0..<3, id: \.self) { _ in
-                            Capsule().fill(Color.black.opacity(0.7)).frame(width: 2, height: 7)
-                        }
-                    }.offset(y: flat ? -18 : -25)
-                }
-                Rectangle().fill(Color(red: 0.42, green: 0.3, blue: 0.18))
-                    .frame(width: 46, height: 9)
-                HStack(spacing: 16) { leg; leg }
-            }
-            // 杯子
-            ZStack {
-                RoundedRectangle(cornerRadius: 2).fill(Color.white)
-                    .frame(width: 13, height: 11)
-                    .overlay(RoundedRectangle(cornerRadius: 2).stroke(Color.black.opacity(0.15)))
-                Rectangle().fill(Color(red: 0.55, green: 0.35, blue: 0.2))
-                    .frame(width: 11, height: 3).offset(y: -3)
-            }.offset(x: -30, y: 12)
-            if scene == .slap {
-                // 红色「啪」
-                Text("啪").font(.headline.bold()).foregroundStyle(.white)
-                    .padding(7)
-                    .background(Color.brand, in: .circle)
-                    .offset(x: 34, y: -34)
-            }
-        }
-        .frame(width: 52, height: 72)
-    }
-
-    // 绿挂件：细线吊着、墨镜
-    private func guanjian(scene: Scene) -> some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(Color.black.opacity(0.35)).frame(width: 1, height: 44)
-            Circle().stroke(Color.black.opacity(0.45), lineWidth: 2).frame(width: 9, height: 9)
-            ZStack {
-                Ellipse().fill(Color(red: 0.35, green: 0.72, blue: 0.62))
-                    .frame(width: 36, height: 44)
-                HStack(spacing: 3) {
-                    RoundedRectangle(cornerRadius: 3).fill(Color.black).frame(width: 13, height: 8)
-                    RoundedRectangle(cornerRadius: 3).fill(Color.black).frame(width: 13, height: 8)
-                }.offset(y: -6)
-                Capsule().fill(Color.black.opacity(0.65)).frame(width: 11, height: 2.5).offset(y: 10)
-                if scene == .slap {
-                    // 拍下的手
-                    Circle().fill(Color(red: 0.35, green: 0.72, blue: 0.62))
-                        .frame(width: 13, height: 13).offset(x: -24, y: 26)
+            shape(center, ground, 252 * scale, 8, 4, ink.opacity(0.09))
+            let redX = center - 101 * scale
+            let neckX = center - 37 * scale
+            let boxX = center + 31 * scale
+            let guardX = center + 91 * scale + 3 * sin(t * 2) - left * 12
+            let bounce = laugh ? abs(sin((t-4.8)*12)) * 7 * (1-ease(5.4,6)) : 0
+            for x in [redX, boxX] {
+                for side: CGFloat in [-1, 1] {
+                    let foot = x + side * 10
+                    stroke(.init(x:foot,y:ground-26), .init(x:foot,y:ground), ink, 2)
+                    stroke(.init(x:foot,y:ground), .init(x:foot+side*5,y:ground), ink, 2)
                 }
             }
+            // Headphone-wearing lychee.
+            let ry = ground - 34 - bounce
+            shape(redX, ry-3, 56, 56, 28, ink)
+            shape(redX, ry, 53, 53, 26, .brand)
+            for side: CGFloat in [-1, 1] { shape(redX+side*26, ry, 8, 18, 4, ink) }
+            face(redX, ry-5, grin: !secret || hit || laugh)
+
+            // The neck bends over the others and lands in the reserved email gutter.
+            let hx = neckX + (w-26-neckX)*peek - 18*left
+            let hy = 70 + (emailY-70)*peek + bob
+            stroke(.init(x:neckX,y:135), .init(x:hx,y:hy), purple, 16,
+                   via: .init(x:neckX+peek*78,y:85-peek*110))
+            shape(neckX, 133, 42, 30, 8, purple)
+            shape(neckX, 132, 7, 21, 3, .orange)
+            shape(hx, hy, 46, 47, 15, purple)
+            shape(hx, hy-19, 47, 13, 6, .indigo)
+            face(hx, hy-3, grin: laugh)
+
+            // The yellow radio turns around, then reaches down the right edge.
+            let lift = secret ? ease(1.7,2.1) - ease(4.35,4.53) : 0
+            let by = ground - 28 - 13*lift + (hit ? 5 : 0)
+            let reach = secret ? ease(2.55,4.28) - ease(4.4,4.78) : 0
+            if reach > 0 {
+                let x = boxX+22 + (w-boxX-41)*min(1,reach*1.8)
+                let y = by + (codeY-by)*reach
+                stroke(.init(x:boxX+20,y:by), .init(x:x,y:y), .orange, 5,
+                       via:.init(x:x,y:by-10))
+                shape(x,y,16,13,6,gold)
+                shape(x-9,y-4,18,5,2,gold)
+            }
+            shape(boxX, by-24, 31, 9, 4, ink)
+            shape(boxX, by, 53, 49, 8, gold)
+            if laugh {
+                c.draw(Text("×  ◎").bold().foregroundColor(ink), at:.init(x:boxX,y:by-5))
+                shape(boxX,by+11,24,7,3,.white)
+            } else if secret && t > 2.45 && !hit {
+                for i in -2...2 { shape(boxX+CGFloat(i)*7,by,3,20,1,ink.opacity(0.35)) }
+            } else { face(boxX,by-4,grin:lift > 0.5) }
+
+            let slap = secret ? ease(4.05,4.35) - ease(4.47,4.8) : 0
+            stroke(.init(x:center+91*scale,y:0), .init(x:guardX,y:57), ink.opacity(0.45), 1)
+            if slap > 0 {
+                let palm = CGPoint(x:guardX+(boxX-guardX)*slap,y:70+28*slap)
+                stroke(.init(x:guardX,y:65),palm,teal,6,via:.init(x:guardX+29,y:105))
+                shape(palm.x,palm.y,26,14,7,teal)
+            }
+            shape(guardX,41,10,14,5,teal)
+            shape(guardX,62,44,43,14,teal)
+            face(guardX,58,shades: !hit && reach < 0.6 && peek < 0.5)
+            if hit {
+                c.draw(Text("💥").font(.title), at:.init(x:boxX-19,y:93))
+            } else if secret && t < 1.7 {
+                c.draw(Text("♫").bold().foregroundColor(ink), at:.init(x:redX,y:66+bob))
+            }
         }
-        .offset(y: scene == .slap ? 14 : 0)
     }
 }
