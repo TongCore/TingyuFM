@@ -1394,6 +1394,7 @@ struct LoginView: View {
     var openPlayer: (Int) -> Void = { _ in }
     @ObservedObject private var local = LocalLibrary.shared
     @State private var code = ""
+    @FocusState private var loginFocus: LoginTheaterFocus?
     @State private var cacheBytes: Int64?
     @State private var clearing = false
     @State private var confirmClear = false
@@ -1599,18 +1600,33 @@ struct LoginView: View {
         .background(Color.white, in: .rect(cornerRadius: 18))
     }
 
+    private var greetingText: String {
+        switch Calendar.current.component(.hour, from: Date()) {
+        case 5..<12: return "上午好"
+        case 12..<18: return "下午好"
+        default: return "晚上好"
+        }
+    }
+
     private var loginCard: some View {
         VStack(spacing: 12) {
+            LoginTheaterView(focus: loginFocus)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(greetingText).font(.title2.bold())
+                Text("登录后，先看今天最要紧的事")
+                    .font(.subheadline).foregroundStyle(Color.sub)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             Text("邮箱授权走自有服务器")
                 .font(.caption).foregroundStyle(Color.sub)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            field("邮箱", text: $access.email, keyboard: .emailAddress)
+            field("邮箱", text: $access.email, keyboard: .emailAddress).focused($loginFocus, equals: .email)
             Button { Task { await access.sendCode() } } label: {
                 Text("发送授权码").font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity).frame(height: 48)
                     .background(Color.page, in: .capsule)
             }
-            field("6 位授权码", text: $code, keyboard: .numberPad)
+            field("6 位授权码", text: $code, keyboard: .numberPad).focused($loginFocus, equals: .code)
             Button {
                 Task { await access.verify(code: code) }
             } label: {
