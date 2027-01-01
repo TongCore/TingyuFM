@@ -1428,13 +1428,12 @@ struct LoginView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         headerCard
+                        if !access.loggedIn { loginCard }
                         statsRow
                         localCard
                         downloadCard
                         if access.loggedIn {
                             accountCard
-                        } else {
-                            loginCard
                         }
                         settingsCard
                         if access.loggedIn {
@@ -1610,30 +1609,40 @@ struct LoginView: View {
 
     private var loginCard: some View {
         VStack(spacing: 12) {
-            LoginTheaterView(focus: loginFocus)
-            VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
                 Text(greetingText).font(.title2.bold())
-                Text("登录后，先看今天最要紧的事")
-                    .font(.subheadline).foregroundStyle(Color.sub)
+                Spacer()
+                Text("登录荔枝音乐").font(.subheadline).foregroundStyle(Color.sub)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Text("邮箱授权走自有服务器")
-                .font(.caption).foregroundStyle(Color.sub)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            field("邮箱", text: $access.email, keyboard: .emailAddress).focused($loginFocus, equals: .email)
-            Button { Task { await access.sendCode() } } label: {
-                Text("发送授权码").font(.subheadline.weight(.semibold))
-                    .frame(maxWidth: .infinity).frame(height: 48)
-                    .background(Color.page, in: .capsule)
+            VStack(spacing: LoginTheaterView.gap) {
+                Color.clear.frame(height: LoginTheaterView.stageHeight)
+                    .background(
+                        LinearGradient(colors: [.softBrand, .white], startPoint: .topLeading, endPoint: .bottomTrailing),
+                        in: RoundedRectangle(cornerRadius: 16)
+                    )
+                field("邮箱", text: $access.email, keyboard: .emailAddress)
+                    .textContentType(.emailAddress)
+                    .focused($loginFocus, equals: .email)
+                field("6 位授权码", text: $code, keyboard: .numberPad)
+                    .textContentType(.oneTimeCode)
+                    .focused($loginFocus, equals: .code)
             }
-            field("6 位授权码", text: $code, keyboard: .numberPad).focused($loginFocus, equals: .code)
-            Button {
-                Task { await access.verify(code: code) }
-            } label: {
-                Text("登录").font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-                    .frame(maxWidth: .infinity).frame(height: 48)
-                    .background(Color.brand, in: .capsule)
+            .overlay { LoginTheaterView(focus: loginFocus) }
+            HStack(spacing: 10) {
+                Button { Task { await access.sendCode() } } label: {
+                    Text("发送授权码").foregroundStyle(Color.brand)
+                        .frame(maxWidth: .infinity).frame(height: 48)
+                        .background(Color.softBrand, in: .capsule)
+                }
+                Button {
+                    Task { await access.verify(code: code) }
+                } label: {
+                    Text("登录").foregroundStyle(.white)
+                        .frame(maxWidth: .infinity).frame(height: 48)
+                        .background(Color.brand, in: .capsule)
+                }
             }
+            .font(.subheadline.weight(.semibold))
             if !access.message.isEmpty {
                 Text(access.message).font(.caption).foregroundStyle(Color.sub)
             }
@@ -1719,8 +1728,15 @@ struct LoginView: View {
         TextField(prompt, text: text)
             .keyboardType(keyboard)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
-            .padding(.horizontal, 16).frame(height: 50)
+            .padding(.leading, 16).padding(.trailing, 54)
+            .frame(height: LoginTheaterView.fieldHeight)
             .background(Color.page, in: .rect(cornerRadius: 14))
+            .overlay {
+                let active = keyboard == .emailAddress ? loginFocus == .email : loginFocus == .code
+                RoundedRectangle(cornerRadius: 14)
+                    .stroke(active ? Color.brand.opacity(0.65) : Color.line, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
